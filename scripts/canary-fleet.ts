@@ -181,7 +181,7 @@ async function main() {
             'CODEX_BIN="$(command -v codex >/dev/null 2>&1 && echo ok || echo missing)"',
             'PI_BIN="$(command -v pi >/dev/null 2>&1 && echo ok || echo missing)"',
             'OC_BIN="$(command -v opencode >/dev/null 2>&1 && echo ok || echo missing)"',
-            'GIT_LEAK="$(grep -c "/t/gwt1\\." "$HOME/.gitconfig" 2>/dev/null || true)"',
+            'GIT_LEAK="$(if [ -f "$HOME/.gitconfig" ]; then grep -c "/t/gwt1\\." "$HOME/.gitconfig" 2>/dev/null || true; else echo 0; fi)"',
             'printf "MID=%s HOME=%s SHM=%s SYS=%s T3=%s CLAUDE=%s CODEX=%s PI=%s OC=%s LEAK=%s\\n" "$MID" "$HOME_REAL" "$SHM_OK" "$SYS_USER" "$T3_BIN" "$CLAUDE_BIN" "$CODEX_BIN" "$PI_BIN" "$OC_BIN" "$GIT_LEAK"',
           ].join("\n"),
           60,
