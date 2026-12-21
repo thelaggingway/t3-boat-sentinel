@@ -107,11 +107,22 @@ describe("bouncer ephemeral /dev/shm bootstrap", () => {
     expect(files.gitconfig).toContain("path = ~/.gitconfig");
     expect(files.gitconfig).toContain("https://bouncer.laggingway.com/t/gwt1.payload.sig/p/GH_TOKEN/");
 
-    // OpenCode and Pi reference placeholders + Bifrost reverse URL
+    // OpenCode and Pi reference placeholders + Bifrost reverse URL + x-bf-vk header
     expect(files.opencodeJson).toContain("{env:BIFROST_API_KEY}");
+    expect(files.opencodeJson).toContain('"x-bf-vk": "{env:BIFROST_API_KEY}"');
     expect(files.opencodeJson).toContain("https://bouncer.laggingway.com/t/gwt1.payload.sig/p/BIFROST_API_KEY/v1");
     expect(files.piModelsJson).toContain("$BIFROST_API_KEY");
+    expect(files.piModelsJson).toContain('"authHeader": true');
+    expect(files.piModelsJson).toContain('"x-bf-vk": "$BIFROST_API_KEY"');
     expect(files.piModelsJson).toContain("zai/glm-5.4");
+
+    // Dynamic Pi & OpenCode Bifrost plugins are secret-free (no embedded gwt1 token) and use runtime env
+    expect(files.piBifrostExtension).toContain("process.env.BIFROST_BASE_URL");
+    expect(files.piBifrostExtension).toContain('"x-bf-vk"');
+    expect(files.piBifrostExtension).not.toContain("gwt1.");
+    expect(files.opencodeBifrostPlugin).toContain("process.env.BIFROST_BASE_URL");
+    expect(files.opencodeBifrostPlugin).toContain('"x-bf-vk"');
+    expect(files.opencodeBifrostPlugin).not.toContain("gwt1.");
 
     // Scoped gh shim wraps only gh
     expect(Object.keys(files.shims)).toEqual(["gh"]);
@@ -121,8 +132,12 @@ describe("bouncer ephemeral /dev/shm bootstrap", () => {
       stagingDir: "$HOME/.t3-sentinel/bouncer-stage-1",
       hasShims: true,
       hasPiModels: true,
+      hasPiBifrostExtension: true,
+      hasOpencodeBifrostPlugin: true,
     });
     expect(install).toContain("EnvironmentFile=-/dev/shm/.t3-sentinel-auth/bouncer/env.systemd");
+    expect(install).toContain("$HOME/.pi/agent/extensions/bifrost.ts");
+    expect(install).toContain("$HOME/.config/opencode/plugins/bifrost.ts");
     expect(install).not.toContain("git config --global");
   });
 

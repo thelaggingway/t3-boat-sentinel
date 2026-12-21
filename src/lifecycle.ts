@@ -313,6 +313,8 @@ export class LifecycleManager {
       if (files.gitconfig) writeLocal("gitconfig", files.gitconfig);
       if (files.opencodeJson) writeLocal("opencode.json", files.opencodeJson);
       if (files.piModelsJson) writeLocal("pi-models.json", files.piModelsJson);
+      if (files.piBifrostExtension) writeLocal("pi-bifrost.ts", files.piBifrostExtension);
+      if (files.opencodeBifrostPlugin) writeLocal("opencode-bifrost.ts", files.opencodeBifrostPlugin);
       for (const [tool, script] of Object.entries(files.shims)) {
         writeLocal(`shims/${tool}`, script);
       }
@@ -326,6 +328,8 @@ export class LifecycleManager {
         stagingDir: remoteStage.replace(/^~\//, "$HOME/"),
         hasShims: Object.keys(files.shims).length > 0,
         hasPiModels: files.piModelsJson !== null,
+        hasPiBifrostExtension: files.piBifrostExtension !== null,
+        hasOpencodeBifrostPlugin: files.opencodeBifrostPlugin !== null,
       });
       await this.boat.execOk(sandboxId, installScript, 30);
     } finally {

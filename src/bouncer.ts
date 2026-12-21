@@ -263,6 +263,10 @@ export interface BouncerBootstrapFiles {
   opencodeJson: string | null;
   /** Ephemeral Pi models JSON referencing Bifrost via Bouncer reverse mode. */
   piModelsJson: string | null;
+  /** Secret-free Pi extension dynamically discovering Bifrost models from BIFROST_BASE_URL. */
+  piBifrostExtension: string | null;
+  /** Secret-free OpenCode plugin dynamically discovering Bifrost models from BIFROST_BASE_URL. */
+  opencodeBifrostPlugin: string | null;
   /** Narrow proxy shim scripts (`gh`, etc.) using selective MITM `:8443` + `/dev/shm` CA bundle. */
   shims: Record<string, string>;
 }
@@ -324,6 +328,8 @@ export function buildBouncerBootstrapFiles(
 
   let opencodeJson: string | null = null;
   let piModelsJson: string | null = null;
+  let piBifrostExtension: string | null = null;
+  let opencodeBifrostPlugin: string | null = null;
   if (cfg.bifrost?.secretName) {
     const bfSecret = assertEnvName(cfg.bifrost.secretName.trim());
     const bfPh = cfg.bifrost.placeholder?.trim() || placeholderFor(cfg, bfSecret);
@@ -353,6 +359,9 @@ export function buildBouncerBootstrapFiles(
             options: {
               baseURL: bfBaseUrl,
               apiKey: `{env:${bfSecret}}`,
+              headers: {
+                "x-bf-vk": `{env:${bfSecret}}`,
+              },
             },
             ...(Object.keys(ocModels).length > 0 ? { models: ocModels } : {}),
           },
@@ -366,9 +375,14 @@ export function buildBouncerBootstrapFiles(
       {
         providers: {
           [providerId]: {
+            name: "Bifrost",
             baseUrl: bfBaseUrl,
             api: "openai-completions",
             apiKey: `$${bfSecret}`,
+            authHeader: true,
+            headers: {
+              "x-bf-vk": `$${bfSecret}`,
+            },
             ...(piModels.length > 0 ? { models: piModels } : {}),
           },
         },
@@ -376,6 +390,9 @@ export function buildBouncerBootstrapFiles(
       null,
       2,
     );
+
+    piBifrostExtension = buildPiBifrostExtension(providerId, bfSecret);
+    opencodeBifrostPlugin = buildOpencodeBifrostPlugin(providerId, bfSecret);
   }
 
   let gitconfig: string | null = null;
@@ -443,8 +460,282 @@ export function buildBouncerBootstrapFiles(
     gitconfig,
     opencodeJson,
     piModelsJson,
+    piBifrostExtension,
+    opencodeBifrostPlugin,
     shims,
   };
+}
+
+function buildPiBifrostExtension(providerId: string, secretEnvName: string): string {
+  return `// t3-sentinel-bouncer-bifrost (secret-free; reads BIFROST_BASE_URL and ${secretEnvName} from runtime env)
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const PROVIDER_ID = ${JSON.stringify(providerId)};
+const SECRET_ENV = ${JSON.stringify(secretEnvName)};
+const CACHE_PATH = path.join(os.homedir(), ".cache", "pi-bifrost-models.json");
+
+interface BifrostModelEntry {
+  id: string;
+  context_length?: number;
+  max_input_tokens?: number;
+  max_output_tokens?: number;
+  pricing?: {
+    prompt?: string | number;
+    completion?: string | number;
+    input_cache_read?: string | number;
+    input_cache_write?: string | number;
+  };
+  reasoning?: { supported_efforts?: string[]; toggle?: boolean };
+  supported_parameters?: string[];
+}
+
+function perMillion(val: string | number | undefined): number {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n * 1_000_000 * 1e6) / 1e6;
+}
+
+function buildThinkingLevelMap(efforts?: string[]): Record<string, string | null> | undefined {
+  if (!efforts || efforts.length === 0) return undefined;
+  const supported = new Set(efforts.filter((e) => e !== "none"));
+  if (supported.size === 0) return undefined;
+  const map: Record<string, string | null> = {};
+  for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+    map[level] = supported.has(level) ? level : null;
+  }
+  return map;
+}
+
+function toPiModel(entry: BifrostModelEntry) {
+  const efforts = entry.reasoning?.supported_efforts;
+  const hasReasoning = Boolean(
+    (efforts && efforts.some((e) => e !== "none")) ||
+      entry.reasoning?.toggle ||
+      entry.supported_parameters?.includes("reasoning") ||
+      entry.id.startsWith("gemini/"),
+  );
+  const thinkingLevelMap = buildThinkingLevelMap(efforts);
+  const contextWindow = Number(entry.context_length || entry.max_input_tokens || 128000);
+  const maxTokens = Number(entry.max_output_tokens || 16384);
+  return {
+    type: "chat" as const,
+    id: entry.id,
+    name: entry.id,
+    reasoning: hasReasoning,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    input: (entry.id.startsWith("gemini/") ? ["text", "image"] : ["text"]) as ("text" | "image")[],
+    cost: {
+      input: perMillion(entry.pricing?.prompt),
+      output: perMillion(entry.pricing?.completion),
+      cacheRead: perMillion(entry.pricing?.input_cache_read),
+      cacheWrite: perMillion(entry.pricing?.input_cache_write),
+    },
+    contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 128000,
+    maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 16384,
+  };
+}
+
+function loadCached(): BifrostModelEntry[] {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(CACHE_PATH, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchModels(baseUrl: string, key: string, signal?: AbortSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const res = await fetch(\`\${baseUrl.replace(/\\/+$/, "")}/models\`, {
+      headers: { "x-bf-vk": key, Authorization: \`Bearer \${key}\` },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(\`HTTP \${res.status}\`);
+    const payload = (await res.json()) as { data?: BifrostModelEntry[] };
+    const entries = Array.isArray(payload?.data) ? payload.data : [];
+    if (entries.length > 0) {
+      try {
+        fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true });
+        fs.writeFileSync(CACHE_PATH, JSON.stringify(entries), { mode: 0o600 });
+      } catch {}
+      return entries.map(toPiModel);
+    }
+    return loadCached().map(toPiModel);
+  } catch {
+    return loadCached().map(toPiModel);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export default async function bifrostProviderExtension(pi: any) {
+  const baseUrl = process.env.BIFROST_BASE_URL?.trim();
+  const key = process.env[SECRET_ENV]?.trim();
+  if (!baseUrl || !key) return;
+  const models = await fetchModels(baseUrl, key);
+  if (models.length === 0) return;
+  const keySpec = \`$\${SECRET_ENV}\`;
+  pi.registerProvider(PROVIDER_ID, {
+    name: "Bifrost",
+    baseUrl,
+    apiKey: keySpec,
+    authHeader: true,
+    headers: { "x-bf-vk": keySpec },
+    api: "openai-completions",
+    models,
+    refreshModels: async (ctx?: { signal?: AbortSignal }) => {
+      const liveBase = process.env.BIFROST_BASE_URL?.trim() || baseUrl;
+      const liveKey = process.env[SECRET_ENV]?.trim() || key;
+      return await fetchModels(liveBase, liveKey, ctx?.signal);
+    },
+  });
+}
+`;
+}
+
+function buildOpencodeBifrostPlugin(providerId: string, secretEnvName: string): string {
+  return `// t3-sentinel-bouncer-bifrost (secret-free; reads BIFROST_BASE_URL and ${secretEnvName} from runtime env)
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const PROVIDER_ID = ${JSON.stringify(providerId)};
+const SECRET_ENV = ${JSON.stringify(secretEnvName)};
+const CACHE_PATH = path.join(os.homedir(), ".cache", "opencode-bifrost-models.json");
+
+interface BifrostModelEntry {
+  id: string;
+  context_length?: number;
+  max_input_tokens?: number;
+  max_output_tokens?: number;
+  pricing?: {
+    prompt?: string | number;
+    completion?: string | number;
+    input_cache_read?: string | number;
+    input_cache_write?: string | number;
+  };
+  reasoning?: { supported_efforts?: string[]; toggle?: boolean };
+  supported_parameters?: string[];
+}
+
+function perMillion(val: string | number | undefined): number {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n * 1_000_000 * 1e6) / 1e6;
+}
+
+function loadCached(): BifrostModelEntry[] {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(CACHE_PATH, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchModels(baseUrl: string, key: string): Promise<BifrostModelEntry[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(\`\${baseUrl.replace(/\\/+$/, "")}/models\`, {
+      headers: { "x-bf-vk": key, Authorization: \`Bearer \${key}\` },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(\`HTTP \${res.status}\`);
+    const payload = (await res.json()) as { data?: BifrostModelEntry[] };
+    const entries = Array.isArray(payload?.data) ? payload.data : [];
+    if (entries.length > 0) {
+      try {
+        fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true });
+        fs.writeFileSync(CACHE_PATH, JSON.stringify(entries), { mode: 0o600 });
+      } catch {}
+      return entries;
+    }
+    return loadCached();
+  } catch {
+    return loadCached();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export default {
+  id: "bifrost-gateway",
+  async setup(ctx: any) {
+    const baseUrl = process.env.BIFROST_BASE_URL?.trim();
+    const key = process.env[SECRET_ENV]?.trim();
+    if (!baseUrl || !key) return;
+    const entries = await fetchModels(baseUrl, key);
+    if (entries.length === 0) return;
+
+    await ctx.provider.transform((registry: any) => {
+      registry.update(PROVIDER_ID, (p: any) => {
+        p.activation = "enabled";
+        p.name = "Bifrost";
+        p.package = "@ai-sdk/openai-compatible";
+        p.settings = { ...(p.settings ?? {}), baseURL: baseUrl, apiKey: key };
+        p.headers = { ...(p.headers ?? {}), "x-bf-vk": key };
+      });
+      for (const m of entries) {
+        const context = Number(m.context_length || m.max_input_tokens || 128000);
+        const input = Number(m.max_input_tokens || context);
+        const output = Number(m.max_output_tokens || 16384);
+        const isVision = m.id.startsWith("gemini/");
+        const supportsTools = !m.supported_parameters || m.supported_parameters.includes("tools");
+        const efforts = (m.reasoning?.supported_efforts ?? []).filter((e) => e !== "none");
+        const hasReasoning = Boolean(
+          efforts.length > 0 || m.reasoning?.toggle || m.supported_parameters?.includes("reasoning") || isVision,
+        );
+        registry.models.update(PROVIDER_ID, m.id, (g: any) => {
+          g.type = "chat";
+          g.modelID = m.id;
+          g.name = m.id;
+          g.enabled = true;
+          g.limit = {
+            context: Number.isFinite(context) && context > 0 ? context : 128000,
+            input: Number.isFinite(input) && input > 0 ? input : 128000,
+            output: Number.isFinite(output) && output > 0 ? output : 16384,
+          };
+          g.capabilities = {
+            ...(g.capabilities ?? {}),
+            tools: supportsTools,
+            temperature: true,
+            input: isVision ? ["text", "image"] : ["text"],
+            output: ["text"],
+            reasoning: hasReasoning
+              ? {
+                  supported: true,
+                  ...(m.reasoning?.toggle ? { toggle: true } : {}),
+                  ...(efforts.length > 0 ? { effort: efforts } : {}),
+                }
+              : { supported: false },
+          };
+          g.cost = [
+            {
+              input: perMillion(m.pricing?.prompt),
+              output: perMillion(m.pricing?.completion),
+              cache: {
+                read: perMillion(m.pricing?.input_cache_read),
+                write: perMillion(m.pricing?.input_cache_write),
+              },
+            },
+          ];
+          if (efforts.length > 0) {
+            g.variants = efforts.map((effort) => ({ id: effort, body: { reasoning_effort: effort } }));
+          }
+        });
+      }
+    });
+  },
+};
+`;
 }
 
 /**
@@ -457,6 +748,8 @@ export function buildBouncerInstallScript(opts: {
   tmpfsDir?: string;
   hasShims: boolean;
   hasPiModels: boolean;
+  hasPiBifrostExtension?: boolean;
+  hasOpencodeBifrostPlugin?: boolean;
 }): string {
   const dir = opts.tmpfsDir ?? BOUNCER_TMPFS_DIR;
   const staging = opts.stagingDir;
@@ -475,6 +768,16 @@ export function buildBouncerInstallScript(opts: {
     '    [ -f "$s" ] && install -m 755 "$s" "$DST/shims/$(basename "$s")"',
     "  done",
     "fi",
+    ...(opts.hasPiBifrostExtension
+      ? [
+          'if [ -f "$STAGE/pi-bifrost.ts" ]; then mkdir -p "$HOME/.pi/agent/extensions" && install -m 600 "$STAGE/pi-bifrost.ts" "$HOME/.pi/agent/extensions/bifrost.ts"; fi',
+        ]
+      : []),
+    ...(opts.hasOpencodeBifrostPlugin
+      ? [
+          'if [ -f "$STAGE/opencode-bifrost.ts" ]; then mkdir -p "$HOME/.config/opencode/plugins" && install -m 600 "$STAGE/opencode-bifrost.ts" "$HOME/.config/opencode/plugins/bifrost.ts"; fi',
+        ]
+      : []),
     'find "$STAGE" -type f -exec shred -u -- {} + 2>/dev/null || true',
     'rm -rf "$STAGE"',
     'cat > "$HOME/.config/systemd/user/t3code.service.d/bouncer-env.conf" <<EOF',
@@ -505,5 +808,6 @@ export function buildBouncerBakeCleanupScript(tmpfsDir = BOUNCER_TMPFS_DIR): str
     `if [ -d ${shellQuote(tmpfsDir)} ]; then find ${shellQuote(tmpfsDir)} -type f -exec shred -u -- {} + 2>/dev/null || true; rm -rf ${shellQuote(tmpfsDir)}; fi`,
     'rm -f "$HOME/.config/systemd/user/t3code.service.d/bouncer-env.conf"',
     'if [ -L "$HOME/.pi/agent/models.json" ]; then target="$(readlink "$HOME/.pi/agent/models.json" || true)"; case "$target" in /dev/shm/.t3-sentinel-auth/bouncer/*) rm -f "$HOME/.pi/agent/models.json" ;; esac; fi',
+    'for p in "$HOME/.pi/agent/extensions/bifrost.ts" "$HOME/.config/opencode/plugins/bifrost.ts"; do if [ -f "$p" ] && grep -Fq "t3-sentinel-bouncer-bifrost" "$p"; then rm -f "$p"; fi; done',
   ].join("\n");
 }
