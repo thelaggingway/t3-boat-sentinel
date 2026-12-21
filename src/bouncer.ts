@@ -750,13 +750,22 @@ export function buildBouncerInstallScript(opts: {
   hasPiModels: boolean;
   hasPiBifrostExtension?: boolean;
   hasOpencodeBifrostPlugin?: boolean;
+  bifrostProviderId?: string;
+  bifrostSecretEnv?: string;
 }): string {
   const dir = opts.tmpfsDir ?? BOUNCER_TMPFS_DIR;
-  const staging = opts.stagingDir;
+  const stagingExpr = opts.stagingDir.startsWith("$HOME/")
+    ? `"$HOME"/${shellQuote(opts.stagingDir.slice("$HOME/".length))}`
+    : opts.stagingDir.startsWith("~/")
+      ? `"$HOME"/${shellQuote(opts.stagingDir.slice(2))}`
+      : shellQuote(opts.stagingDir);
+  const instaboxSystemdEnv = "/dev/shm/.t3-sentinel-auth/instabox-secrets.systemd";
+  const bfProviderId = opts.bifrostProviderId ?? "bifrost";
+  const bfSecretEnv = opts.bifrostSecretEnv ?? "BIFROST_API_KEY";
   const lines = [
     "set -euo pipefail",
     "umask 077",
-    `STAGE=${shellQuote(staging)}`,
+    `STAGE=${stagingExpr}`,
     `DST=${shellQuote(dir)}`,
     'mkdir -p "$(dirname "$DST")" "$DST" "$DST/shims" "$HOME/.config/systemd/user/t3code.service.d"',
     'chmod 700 "$(dirname "$DST")" "$DST" "$DST/shims"',
@@ -780,23 +789,74 @@ export function buildBouncerInstallScript(opts: {
       : []),
     'find "$STAGE" -type f -exec shred -u -- {} + 2>/dev/null || true',
     'rm -rf "$STAGE"',
+    // Convert InstaBox Org Secrets (/run/instabox/secrets/env uses `export K=V`) into systemd EnvironmentFile format in tmpfs
+    `if [ -r /run/instabox/secrets/env ]; then sed -E 's/^[[:space:]]*export[[:space:]]+//' /run/instabox/secrets/env > ${shellQuote(instaboxSystemdEnv)}.tmp && chmod 600 ${shellQuote(instaboxSystemdEnv)}.tmp && mv -f ${shellQuote(instaboxSystemdEnv)}.tmp ${shellQuote(instaboxSystemdEnv)}; fi`,
     'cat > "$HOME/.config/systemd/user/t3code.service.d/bouncer-env.conf" <<EOF',
     "[Service]",
+    `EnvironmentFile=-${instaboxSystemdEnv}`,
     `EnvironmentFile=-${dir}/env.systemd`,
-    ...(opts.hasShims
-      ? [`Environment=PATH=${dir}/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`]
-      : []),
+    `Environment=PATH=${opts.hasShims ? `${dir}/shims:` : ""}%h/.local/bin:%h/.bun/bin:/opt/npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
     "EOF",
     ...(opts.hasPiModels
       ? [
           'mkdir -p "$HOME/.pi/agent"',
           `ln -sfn ${shellQuote(`${dir}/pi-models.json`)} "$HOME/.pi/agent/models.json"`,
+          // Hydrate live Bifrost model catalog into ephemeral /dev/shm opencode.json + pi-models.json (non-fatal)
+          `if [ -r ${shellQuote(`${dir}/env.sh`)} ] && command -v node >/dev/null 2>&1; then`,
+          `  ( . ${shellQuote(`${dir}/env.sh`)}; BIFROST_SYNC_DIR=${shellQuote(dir)} BIFROST_PROVIDER_ID=${shellQuote(bfProviderId)} BIFROST_SECRET_ENV=${shellQuote(bfSecretEnv)} node -e '
+const fs = require("node:fs");
+const dir = process.env.BIFROST_SYNC_DIR;
+const pid = process.env.BIFROST_PROVIDER_ID || "bifrost";
+const senv = process.env.BIFROST_SECRET_ENV || "BIFROST_API_KEY";
+const base = (process.env.BIFROST_BASE_URL || "").replace(/\\/+$/, "");
+const key = (process.env[senv] || "").trim();
+if (!base || !key) process.exit(0);
+const pm = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.round(n * 1e6 * 1e6) / 1e6 : 0; };
+(async () => {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch(base + "/models", { headers: { Authorization: "Bearer " + key, "x-bf-vk": key }, signal: ctl.signal });
+    if (!r.ok) return;
+    const data = await r.json();
+    const list = Array.isArray(data?.data) ? data.data : [];
+    if (!list.length) return;
+    const ocModels = {};
+    const piModels = [];
+    for (const m of list) {
+      if (!m || typeof m.id !== "string" || !m.id) continue;
+      const ctx = Number(m.context_length || m.max_input_tokens || 128000) || 128000;
+      const out = Number(m.max_output_tokens || 16384) || 16384;
+      const efforts = Array.isArray(m.reasoning?.supported_efforts) ? m.reasoning.supported_efforts.filter((e) => e !== "none") : [];
+      const reasoning = Boolean(efforts.length || m.reasoning?.toggle || m.supported_parameters?.includes("reasoning") || m.id.startsWith("gemini/"));
+      const vision = m.id.startsWith("gemini/");
+      const cost = { input: pm(m.pricing?.prompt), output: pm(m.pricing?.completion), cacheRead: pm(m.pricing?.input_cache_read), cacheWrite: pm(m.pricing?.input_cache_write) };
+      ocModels[m.id] = { name: m.id, tool_call: true, reasoning, attachment: vision, modalities: { input: vision ? ["text", "image"] : ["text"], output: ["text"] }, limit: { context: ctx, output: out }, cost: { input: cost.input, output: cost.output, cache_read: cost.cacheRead, cache_write: cost.cacheWrite } };
+      const tmap = efforts.length ? Object.fromEntries(["minimal","low","medium","high","xhigh","max"].map((l) => [l, efforts.includes(l) ? l : null])) : undefined;
+      piModels.push({ id: m.id, name: m.id, reasoning, ...(tmap ? { thinkingLevelMap: tmap } : {}), input: vision ? ["text", "image"] : ["text"], cost, contextWindow: ctx, maxTokens: out });
+    }
+    const ocPath = dir + "/opencode.json";
+    if (fs.existsSync(ocPath)) {
+      const oc = JSON.parse(fs.readFileSync(ocPath, "utf8"));
+      if (oc?.provider?.[pid]) { oc.provider[pid].models = ocModels; fs.writeFileSync(ocPath, JSON.stringify(oc, null, 2), { mode: 0o600 }); }
+    }
+    const piPath = dir + "/pi-models.json";
+    if (fs.existsSync(piPath)) {
+      const pi = JSON.parse(fs.readFileSync(piPath, "utf8"));
+      if (pi?.providers?.[pid]) { pi.providers[pid].models = piModels; fs.writeFileSync(piPath, JSON.stringify(pi, null, 2), { mode: 0o600 }); }
+    }
+  } catch {} finally { clearTimeout(t); }
+})();
+' ) || true`,
+          "fi",
         ]
       : []),
     // Non-secret ~/.bashrc hook: loads ephemeral /dev/shm env only if present.
     'if [ -f "$HOME/.bashrc" ] && grep -Fq "# t3-sentinel-bouncer-env" "$HOME/.bashrc"; then :',
     'else printf "\\n# t3-sentinel-bouncer-env\\n[ -r %s ] && . %s\\n" ' +
       `${shellQuote(`${dir}/env.sh`)} ${shellQuote(`${dir}/env.sh`)} >> "$HOME/.bashrc"; fi`,
+    'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"',
+    "systemctl --user daemon-reload 2>/dev/null || true",
     "echo bouncer:installed",
   ];
   return lines.join("\n");

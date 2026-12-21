@@ -8406,7 +8406,8 @@ export class HubServer {
         resolvedAutoGrowDisk ||
         autoKillRunawayChanged ||
         needsProviderSessionRestore ||
-        needsCiCacheRestore
+        needsCiCacheRestore ||
+        this.config.bouncer?.enabled
       );
       const current = this.state.getHubSandbox(sandboxId) ?? sb;
       if (needsVmProvision) {

@@ -330,6 +330,8 @@ export class LifecycleManager {
         hasPiModels: files.piModelsJson !== null,
         hasPiBifrostExtension: files.piBifrostExtension !== null,
         hasOpencodeBifrostPlugin: files.opencodeBifrostPlugin !== null,
+        bifrostProviderId: cfg.bifrost?.providerId ?? "bifrost",
+        bifrostSecretEnv: cfg.bifrost?.secretName ?? "BIFROST_API_KEY",
       });
       await this.boat.execOk(sandboxId, installScript, 30);
     } finally {

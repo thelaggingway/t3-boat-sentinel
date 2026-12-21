@@ -135,7 +135,11 @@ describe("bouncer ephemeral /dev/shm bootstrap", () => {
       hasPiBifrostExtension: true,
       hasOpencodeBifrostPlugin: true,
     });
+    expect(install).toContain('STAGE="$HOME"');
+    expect(install).not.toContain("STAGE='$HOME/");
+    expect(install).toContain("EnvironmentFile=-/dev/shm/.t3-sentinel-auth/instabox-secrets.systemd");
     expect(install).toContain("EnvironmentFile=-/dev/shm/.t3-sentinel-auth/bouncer/env.systemd");
+    expect(install).toContain("%h/.local/bin:%h/.bun/bin:/opt/npm/bin");
     expect(install).toContain("$HOME/.pi/agent/extensions/bifrost.ts");
     expect(install).toContain("$HOME/.config/opencode/plugins/bifrost.ts");
     expect(install).not.toContain("git config --global");
