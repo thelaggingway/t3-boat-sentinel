@@ -6475,12 +6475,15 @@ export class HubServer {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || this.destroyingSandboxes.has(sandboxId)) return;
     if (this.lifecycle.deletionGate && reason !== "data-expired") {
+      const proj = this.state.getAllProjects(this.config)[sb.project];
       const decision = await this.lifecycle.deletionGate.authorize({
         sandboxId,
         machineClass: "user-work",
         trigger: "parked-expired",
         project: sb.project,
         threadIds: [...sb.threadIds],
+        workdir: proj?.workdir,
+        hasRepo: Boolean(proj?.repo),
         reachable: false,
       });
       if (!decision.allowed) {
@@ -8852,25 +8855,29 @@ export class HubServer {
   private async doDestroyHubSandbox(sb: HubSandboxRecord, reason: string, pull: boolean): Promise<void> {
     const sandboxId = sb.sandboxId;
     if (this.lifecycle.deletionGate && reason !== "data-expired") {
-      const trigger: DeletionTrigger = reason.includes("force")
-        ? "force-reset"
-        : reason.includes("settle")
-          ? reason.includes("auto")
-            ? "auto-settle"
-            : "explicit-settle"
-          : reason.includes("auto-archive")
-            ? "auto-archive"
-            : reason.includes("max-sleeping")
-              ? "max-sleeping-hours"
-              : "archive";
+      const isFailedPreDispatch = reason === "chat-launch-failed";
+      const trigger: DeletionTrigger = isFailedPreDispatch
+        ? "failed-spawn"
+        : reason.includes("force")
+          ? "force-reset"
+          : reason.includes("settle")
+            ? reason.includes("auto")
+              ? "auto-settle"
+              : "explicit-settle"
+            : reason.includes("auto-archive")
+              ? "auto-archive"
+              : reason.includes("max-sleeping")
+                ? "max-sleeping-hours"
+                : "archive";
       const proj = this.state.getAllProjects(this.config)[sb.project];
       const decision = await this.lifecycle.deletionGate.authorize({
         sandboxId,
-        machineClass: "user-work",
+        machineClass: isFailedPreDispatch ? "failed-pre-dispatch" : "user-work",
         trigger,
         project: sb.project,
         threadIds: [...sb.threadIds],
         workdir: proj?.workdir,
+        hasRepo: Boolean(proj?.repo),
         reachable: sb.phase === "running",
       });
       if (!decision.allowed) {

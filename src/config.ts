@@ -3050,6 +3050,8 @@ function parseDeletionGateConfig(raw: unknown): DeletionGateConfig | undefined {
       typeof r.allowVerifiedArchiveDelete === "boolean"
         ? r.allowVerifiedArchiveDelete
         : DEFAULT_DELETION_GATE_CONFIG.allowVerifiedArchiveDelete,
+    ...(typeof r.allowParkedExpiryDelete === "boolean" ? { allowParkedExpiryDelete: r.allowParkedExpiryDelete } : {}),
+    ...(typeof r.allowNonRepoDelete === "boolean" ? { allowNonRepoDelete: r.allowNonRepoDelete } : {}),
     ...(deleteApiKey ? { deleteApiKey } : {}),
   };
 }

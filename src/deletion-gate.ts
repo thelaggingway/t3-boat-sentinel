@@ -43,6 +43,10 @@ export interface DeletionGateConfig {
   quarantineOrphans: boolean;
   /** Allow explicit archive (not only explicit settle) to trigger publication-verified deletion (default false). */
   allowVerifiedArchiveDelete: boolean;
+  /** Allow parked settled VMs to be deleted after `boat.parkedTtlHours` expires (default false). */
+  allowParkedExpiryDelete?: boolean;
+  /** Allow explicit archive/settle deletion on non-repo scratch projects where no git remote exists (default false). */
+  allowNonRepoDelete?: boolean;
   /** Optional separate InstaBox API key holding `machines:delete` (so Sentinel's main key holds none). */
   deleteApiKey?: string;
 }
@@ -69,6 +73,8 @@ export interface DeletionRequest {
   workdir?: string;
   /** True when the VM is currently reachable for git inspection; stopped VMs fail closed unless already verified. */
   reachable?: boolean;
+  /** False for scratch projects with no configured git remote (`project.repo` absent). */
+  hasRepo?: boolean;
 }
 
 export type DeletionDecision =
@@ -204,6 +210,7 @@ export class PublicationDeletionGate {
 
     const allowedTriggers = new Set<DeletionTrigger>(["explicit-settle", "force-reset"]);
     if (this.config.allowVerifiedArchiveDelete) allowedTriggers.add("archive");
+    if (this.config.allowParkedExpiryDelete) allowedTriggers.add("parked-expired");
     if (!allowedTriggers.has(req.trigger)) {
       const reason = `trigger-${req.trigger}-cannot-authorize-user-work-deletion`;
       return { allowed: false, action: "park", reason };
@@ -211,6 +218,14 @@ export class PublicationDeletionGate {
 
     if (req.trigger === "force-reset") {
       return { allowed: true, reason: "explicit-operator-force-reset" };
+    }
+
+    if (req.trigger === "parked-expired" && this.config.allowParkedExpiryDelete) {
+      return { allowed: true, reason: "parked-ttl-expired-policy" };
+    }
+
+    if (req.hasRepo === false && this.config.allowNonRepoDelete) {
+      return { allowed: true, reason: "non-repo-scratch-explicit-cleanup" };
     }
 
     if (req.reachable === false) {

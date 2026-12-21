@@ -121,6 +121,68 @@ describe("PublicationDeletionGate", () => {
     }
   });
 
+  test("verified mode honors opt-in archive, parked-expired TTL, and non-repo scratch policies while keeping dirty repos and orphans blocked", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3s-delgate-opt-"));
+    const cfg: DeletionGateConfig = {
+      mode: "verified",
+      quarantineOrphans: true,
+      allowVerifiedArchiveDelete: true,
+      allowParkedExpiryDelete: true,
+      allowNonRepoDelete: true,
+    };
+    try {
+      const dirtyGate = new PublicationDeletionGate(
+        cfg,
+        dir,
+        makeFakeProvider({ exitCode: 22, stdout: "FAIL:dirty-worktree:/data/home/demo\n" }),
+      );
+      // Explicit archive on dirty git repo STILL fails closed
+      const dirtyArchive = await dirtyGate.authorize({
+        sandboxId: "m_dirty_arch",
+        machineClass: "user-work",
+        trigger: "archive",
+        workdir: "/data/home/demo",
+        hasRepo: true,
+        reachable: true,
+      });
+      expect(dirtyArchive.allowed).toBe(false);
+
+      // Explicit archive on non-repo scratch project succeeds
+      const scratchArchive = await dirtyGate.authorize({
+        sandboxId: "m_scratch",
+        machineClass: "user-work",
+        trigger: "archive",
+        project: "scratch",
+        workdir: "/home/user",
+        hasRepo: false,
+        reachable: true,
+      });
+      expect(scratchArchive.allowed).toBe(true);
+
+      // Parked settled VM past parkedTtlHours succeeds when allowParkedExpiryDelete is enabled
+      const expired = await dirtyGate.authorize({
+        sandboxId: "m_parked_old",
+        machineClass: "user-work",
+        trigger: "parked-expired",
+        project: "demo",
+        workdir: "/data/home/demo",
+        hasRepo: true,
+        reachable: false,
+      });
+      expect(expired.allowed).toBe(true);
+
+      // auto-settle and orphan STILL blocked
+      expect(
+        (await dirtyGate.authorize({ sandboxId: "m_auto", machineClass: "user-work", trigger: "auto-settle", reachable: true })).allowed,
+      ).toBe(false);
+      expect(
+        (await dirtyGate.authorize({ sandboxId: "m_orph", machineClass: "unknown", trigger: "orphan" })).allowed,
+      ).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("parsePublicationVerificationOutput fails closed on missing OK marker or SHA mismatch", () => {
     expect(parsePublicationVerificationOutput("", 0).ok).toBe(false);
     expect(
