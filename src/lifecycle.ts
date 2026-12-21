@@ -1,8 +1,17 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomToken } from "./auth.ts";
+import {
+  BouncerTokenSigner,
+  BOUNCER_TMPFS_DIR,
+  buildBouncerBakeCleanupScript,
+  buildBouncerBootstrapFiles,
+  buildBouncerInstallScript,
+} from "./bouncer.ts";
+import { PublicationDeletionGate } from "./deletion-gate.ts";
 import { defaultPreviewAllowedHosts } from "./providers/index.ts";
 import {
   asSandboxProvider,
@@ -240,6 +249,10 @@ export class LifecycleManager {
   private readonly isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
   /** Provider sign-ins synced across chat VMs (`t3.persistProviderSessions`). */
   readonly providerSessions: ProviderSessionStore;
+  /** Optional publication-safe deletion gate (enforced before local state forget or provider delete). */
+  readonly deletionGate: PublicationDeletionGate | null;
+  /** Optional delegated Ed25519 Bouncer token signer (mints per-VM short-lived credentials locally). */
+  private bouncerSigner: BouncerTokenSigner | null = null;
   /** Exact T3 versions for providers without snapshots (`t3.version: latest`). */
   private readonly t3Releases: T3ReleaseResolver;
 
@@ -262,7 +275,62 @@ export class LifecycleManager {
       credentialsDir: opts.credentialsDir,
       sharedState: opts.sharedState,
     });
+    this.deletionGate = config.deletionGate
+      ? new PublicationDeletionGate(config.deletionGate, config.stateDir, this.boat)
+      : null;
     this.t3Releases = opts.t3Releases ?? new T3ReleaseResolver();
+  }
+
+  private getBouncerSigner(): BouncerTokenSigner | null {
+    if (!this.config.bouncer?.enabled) return null;
+    if (!this.bouncerSigner) this.bouncerSigner = new BouncerTokenSigner(this.config.bouncer);
+    return this.bouncerSigner;
+  }
+
+  /**
+   * Mints a fresh per-VM delegated Ed25519 Bouncer token and installs all ephemeral files strictly
+   * under `/dev/shm/.t3-sentinel-auth/bouncer/` via file upload (never exec argv, never `~/.gitconfig`).
+   */
+  async provisionBouncerInSandbox(sandboxId: string, generation = 1): Promise<void> {
+    const cfg = this.config.bouncer;
+    if (!cfg?.enabled) return;
+    const signer = this.getBouncerSigner();
+    if (!signer) return;
+    const { token } = signer.mintForSandbox(sandboxId, generation);
+    const files = buildBouncerBootstrapFiles(cfg, token);
+    const localDir = mkdtempSync(join(tmpdir(), "t3s-bouncer-"));
+    const remoteStage = `~/.t3-sentinel/bouncer-stage-${randomBytes(6).toString("hex")}`;
+    try {
+      const uploads: Array<{ local: string; remote: string }> = [];
+      const writeLocal = (rel: string, content: string) => {
+        const full = join(localDir, rel);
+        mkdirSync(dirname(full), { recursive: true, mode: 0o700 });
+        writeFileSync(full, content, { mode: 0o600 });
+        uploads.push({ local: full, remote: `${remoteStage}/${rel}` });
+      };
+      writeLocal("env.systemd", files.envSystemd);
+      writeLocal("env.sh", files.envSh);
+      if (files.gitconfig) writeLocal("gitconfig", files.gitconfig);
+      if (files.opencodeJson) writeLocal("opencode.json", files.opencodeJson);
+      if (files.piModelsJson) writeLocal("pi-models.json", files.piModelsJson);
+      for (const [tool, script] of Object.entries(files.shims)) {
+        writeLocal(`shims/${tool}`, script);
+      }
+      await this.boat.execOk(
+        sandboxId,
+        `umask 077 && mkdir -p ${remoteStage} ${remoteStage}/shims && chmod 700 ${remoteStage} ${remoteStage}/shims`,
+        20,
+      );
+      await Promise.all(uploads.map((u) => this.boat.upload(sandboxId, u.local, u.remote)));
+      const installScript = buildBouncerInstallScript({
+        stagingDir: remoteStage.replace(/^~\//, "$HOME/"),
+        hasShims: Object.keys(files.shims).length > 0,
+        hasPiModels: files.piModelsJson !== null,
+      });
+      await this.boat.execOk(sandboxId, installScript, 30);
+    } finally {
+      rmSync(localDir, { recursive: true, force: true });
+    }
   }
 
   /**
@@ -1095,7 +1163,12 @@ export class LifecycleManager {
     let tempId: string;
     try {
       // Never raced against the signal: losing the id would leak the VM. A cancel lands right after.
-      tempId = await this.boat.create({ name: tempName, size, fromSnapshot });
+      tempId = await this.boat.create({
+        name: tempName,
+        size,
+        fromSnapshot,
+        labels: { "t3-sentinel-purpose": "bake" },
+      });
     } catch (err) {
       endStep("failed");
       throw err;
@@ -1360,7 +1433,8 @@ export class LifecycleManager {
         });
       }
 
-      // Flush every write of the bake to the VM's disk before it stops and the snapshot is taken
+      // Strip any ephemeral Bouncer material and flush every write before stopping for snapshot
+      await execOk(buildBouncerBakeCleanupScript(), 30).catch(() => {});
       await execOk("sync", 120);
       if (hasCapability(this.boat, "pause") && this.boat.pause) {
         beginStep("stop");
@@ -1528,6 +1602,17 @@ export class LifecycleManager {
       if (activeIds.has(sb.id) || this.inFlightBakes.has(sb.id) || this.inFlightSpawns.has(sb.id)) continue;
       if (this.state.listPendingDeletes().some((d) => d.sandboxId === sb.id)) continue;
       if (this.locks.size > 0 || this.reservedSlots.size > 0 || this.inFlightSpawns.size > 0) continue;
+      if (this.deletionGate) {
+        const decision = await this.deletionGate.authorize({
+          sandboxId: sb.id,
+          machineClass: "unknown",
+          trigger: "orphan",
+        });
+        if (!decision.allowed) {
+          console.warn(`[reaper] quarantined orphan sentinel sandbox ${sb.id} (${sb.name}): ${decision.reason}`);
+          continue;
+        }
+      }
       console.warn(`[reaper] found orphan sentinel sandbox ${sb.id} (${sb.name}) -> queueing delete`);
       this.state.queueDelete(sb.id, "orphan");
       await this.boat.delete(sb.id).catch((e) => console.warn("[reaper] orphan delete failed:", e));
@@ -1618,6 +1703,13 @@ export class LifecycleManager {
      * available. That exact cold-boot command gets the bake budget; ordinary bootCmds never do.
      */
     coldBakeBoot?: boolean;
+    /**
+     * Explicit base-only provisioning mode: restore from base snapshot and deterministically clone
+     * `project.repo` into `project.workdir` (preserving caches and verifying branch + SHA).
+     */
+    baseOnlyClone?: boolean;
+    /** Optional unique thread branch created on fresh base-only clones (e.g. `t3/abc123`). */
+    threadBranch?: string;
     /**
      * Fresh Hub VMs only: receives the safe checkout outcome as soon as repo sync/recovery has one,
      * before later boot steps can fail. Slot and bake provisioning leave this unset.
@@ -1786,11 +1878,16 @@ export class LifecycleManager {
     };
     if (klavRouting?.gitProfile) await waitForBeforeBoot();
 
-    // After `injectFiles` (which may carry git credentials), before the `.env` and `bootCmd` that use the tree
-    const repoSyncStartedAt = Date.now();
-    const repoSync = runsRepoSync ? await this.syncRepoToRemote(sandboxId, projectName, project!) : undefined;
-    const repoSyncMs = Date.now() - repoSyncStartedAt;
-    let gitCheckout = repoSync ? gitCheckoutOutcomeFromRepoSync(repoSync) : undefined;
+    // Ephemeral per-VM Bouncer credentials must be active in /dev/shm BEFORE any git clone/sync.
+    if (this.config.bouncer?.enabled) {
+      await this.provisionBouncerInSandbox(sandboxId, 1);
+    }
+
+    // Explicit deterministic base-only clone (does NOT ride checkout recovery or wipe ~/.bun/install/cache)
+    const isBaseOnlyClone = opts.baseOnlyClone === true && Boolean(project?.repo);
+    let repoSync: RepoSyncResult | undefined;
+    let repoSyncMs = 0;
+    let gitCheckout: GitCheckoutOutcome | undefined;
     let gitCheckoutReported = false;
     const reportGitCheckout = () => {
       if (!gitCheckout || gitCheckoutReported) return;
@@ -1801,6 +1898,41 @@ export class LifecycleManager {
         console.warn(`[sync] ${projectName} on ${sandboxId}: checkout outcome could not be recorded`);
       }
     };
+
+    if (isBaseOnlyClone && project?.repo) {
+      const cloneStartedAt = Date.now();
+      const bouncerEnvLine = this.config.bouncer?.enabled ? `[ -r ${shellQuote(`${BOUNCER_TMPFS_DIR}/env.sh`)} ] && . ${shellQuote(`${BOUNCER_TMPFS_DIR}/env.sh`)}; ` : "";
+      const branchStep = opts.threadBranch
+        ? `git -C ${shellQuote(project.workdir)} checkout -B ${shellQuote(opts.threadBranch)} && `
+        : "";
+      const cloneScript = [
+        "set -euo pipefail",
+        `${bouncerEnvLine}mkdir -p "$(dirname ${shellQuote(project.workdir)})"`,
+        `rm -rf ${shellQuote(project.workdir)}`,
+        `git clone --single-branch ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
+        `${branchStep}SHA="$(git -C ${shellQuote(project.workdir)} rev-parse HEAD)"`,
+        `BR="$(git -C ${shellQuote(project.workdir)} symbolic-ref --quiet --short HEAD || echo HEAD)"`,
+        'printf "BASE_CLONE_OK %s %s\\n" "$BR" "$SHA"',
+      ].join("\n");
+      try {
+        const out = await this.boat.execOk(sandboxId, cloneScript, BAKE_CMD_TIMEOUT_SECS);
+        const match = /^BASE_CLONE_OK\s+(\S+)\s+([0-9a-f]{40})$/m.exec(out);
+        if (!match) throw new Error("base-only clone did not produce verified branch and commit SHA");
+        gitCheckout = { status: "synced", reason: null, sha: match[2].slice(0, 12) };
+      } catch (err) {
+        gitCheckout = { status: "failed", reason: "recovery-failed" };
+        reportGitCheckout();
+        throw err;
+      }
+      repoSyncMs = Date.now() - cloneStartedAt;
+      reportGitCheckout();
+    } else {
+      // After `injectFiles` (which may carry git credentials), before the `.env` and `bootCmd` that use the tree
+      const repoSyncStartedAt = Date.now();
+      repoSync = runsRepoSync ? await this.syncRepoToRemote(sandboxId, projectName, project!) : undefined;
+      repoSyncMs = Date.now() - repoSyncStartedAt;
+      gitCheckout = repoSync ? gitCheckoutOutcomeFromRepoSync(repoSync) : undefined;
+    }
 
     // Hub-created scratch/local projects have no remote: their VMs still need the workspace folder
     // before T3 `project.create` runs, and must never take the Git clone fallback.
@@ -1840,7 +1972,8 @@ export class LifecycleManager {
     await waitForBeforeBoot();
 
     // A failed bounded sync must not trigger another fetch with the longer boot timeout.
-    const handledGit = repoSync?.status === "synced" || repoSync?.status === "failed" || gitCheckout?.reason === "recovery-clone-unverified";
+    const handledGit =
+      isBaseOnlyClone || repoSync?.status === "synced" || repoSync?.status === "failed" || gitCheckout?.reason === "recovery-clone-unverified";
     const bootCmd = project && projectBootCommand(project, handledGit);
     if (bootCmd) {
       const coldBakeBoot = opts.coldBakeBoot === true;

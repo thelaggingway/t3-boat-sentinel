@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
+import { CodexQuietPreRefresher } from "./codex-prerefresh.ts";
+import type { DeletionTrigger } from "./deletion-gate.ts";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import {
   AUTH_STANDARD_CLIENT_SCOPES,
@@ -1262,6 +1264,7 @@ export class HubServer {
   /** The VM each client's provider setup flow runs on, per instance. */
   private readonly providerSetupRouter = new ProviderSetupRouter();
   private readonly devinAuthCallbacks: DevinAuthCallbackBook;
+  private readonly codexPreRefresher: CodexQuietPreRefresher | null;
   /** Provider setup streams forwarded per client socket, so a flow that moves VM takes them along. */
   private readonly providerStreams = new WeakMap<
     ServerWebSocket<HubWsData>,
@@ -1552,6 +1555,17 @@ export class HubServer {
     this.boat = asSandboxProvider(provider);
     this.findSharedProjectTemplate = opts.findSharedProjectTemplate;
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
+    this.codexPreRefresher = config.codexPreRefresh?.enabled
+      ? new CodexQuietPreRefresher(
+          {
+            enabled: true,
+            authFilePath: join(config.stateDir, "credentials", "codex", "auth.json"),
+            maxAgeDays: config.codexPreRefresh.maxAgeDays,
+            codexBin: config.codexPreRefresh.codexBin,
+          },
+          () => this.state.listHubSandboxes().filter((s) => s.phase === "running").length,
+        )
+      : null;
     this.lifecycle.providerSessions.addForgetHook((instanceId) => this.purgeProviderSessionFromRunningVms(instanceId));
     this.lifecycle.providerSessions.addCaptureHook((instanceId, sourceSandboxId, opts) =>
       this.propagateProviderSessionToRunningVms(instanceId, sourceSandboxId, opts),
@@ -6460,6 +6474,20 @@ export class HubServer {
   async expireParkedSandbox(sandboxId: string, reason: string, opts: { ttlHours?: number } = {}): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || this.destroyingSandboxes.has(sandboxId)) return;
+    if (this.lifecycle.deletionGate && reason !== "data-expired") {
+      const decision = await this.lifecycle.deletionGate.authorize({
+        sandboxId,
+        machineClass: "user-work",
+        trigger: "parked-expired",
+        project: sb.project,
+        threadIds: [...sb.threadIds],
+        reachable: false,
+      });
+      if (!decision.allowed) {
+        console.warn(`[hub] deletion gate kept parked sandbox ${sandboxId} (${reason}): ${decision.reason}`);
+        return;
+      }
+    }
     this.destroyingSandboxes.add(sandboxId);
     try {
       this.recoverCachedUsage(sandboxId, sb.threadIds);
@@ -7695,17 +7723,25 @@ export class HubServer {
     let snapshotToUse: string | undefined = supportsSnapshots ? project.snapshot : undefined;
     let effectiveProject: ProjectConfig = effectiveProjectConfig(project, hub.projectOverrides?.[projectKey]);
     let fallbackCloning = false;
+    const isBaseOnlyProject =
+      effectiveProject.provisioningMode === "base-only" ||
+      this.config.boat.provisioningMode === "base-only";
     if (supportsSnapshots) {
       let snapshots = await this.boat.listSnapshots!();
       if (
-        !snapshots.includes(project.snapshot) &&
+        !snapshots.includes(isBaseOnlyProject ? this.config.boat.baseSnapshot : project.snapshot) &&
         "invalidateSnapshotCache" in this.boat &&
         typeof (this.boat as { invalidateSnapshotCache?: () => void }).invalidateSnapshotCache === "function"
       ) {
         (this.boat as { invalidateSnapshotCache: () => void }).invalidateSnapshotCache();
         snapshots = await this.boat.listSnapshots!();
       }
-      if (!snapshots.includes(project.snapshot)) {
+      if (isBaseOnlyProject) {
+        if (!snapshots.includes(this.config.boat.baseSnapshot)) {
+          throw new Error(`Base snapshot "${this.config.boat.baseSnapshot}" does not exist yet. Run \`sentinel bake base\` first.`);
+        }
+        snapshotToUse = this.config.boat.baseSnapshot;
+      } else if (!snapshots.includes(project.snapshot)) {
         if (snapshots.includes(this.config.boat.baseSnapshot) && project.bakeCmd) {
           snapshotToUse = this.config.boat.baseSnapshot;
           fallbackCloning = true;
@@ -7723,6 +7759,18 @@ export class HubServer {
         ...effectiveProject,
         bootCmd: projectBakeCommand(project, project.bakeCmd, true),
       };
+    }
+
+    if (this.codexPreRefresher) {
+      const preRes = await this.codexPreRefresher.maybeRefresh().catch((err) => ({
+        status: "failed" as const,
+        reason: redactForLog(err),
+      }));
+      if (preRes.status === "refreshed") {
+        console.log(`[codex-prerefresh] refreshed stored auth.json during quiet window (${preRes.previousFreshness} -> ${preRes.newFreshness})`);
+      } else if (preRes.status === "failed") {
+        console.warn(`[codex-prerefresh] quiet-window refresh failed (continuing with stored token): ${preRes.reason}`);
+      }
     }
 
     const size = project.size ?? this.config.boat.defaultSize;
@@ -7941,13 +7989,17 @@ export class HubServer {
         mintToken: true,
         injectProviderSessions: true,
         installProviderRuntimes: !supportsSnapshots,
-        // A fallback clone is already fresh; a project snapshot is as old as its bake
+        // A fallback or base-only clone is already fresh; a project snapshot is as old as its bake
         syncRepoToRemote:
           !fallbackCloning &&
+          !isBaseOnlyProject &&
           project.kind !== "scratch" &&
           project.kind !== "local" &&
           project.syncToRemoteOnStart !== false,
         onGitCheckout: recordGitCheckout,
+        ...(isBaseOnlyProject && effectiveProject.repo
+          ? { baseOnlyClone: true, threadBranch: `t3/${shortThread}`, coldBakeBoot: true }
+          : {}),
         ...(fallbackCloning ? { coldBakeBoot: true } : {}),
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
@@ -8291,6 +8343,10 @@ export class HubServer {
 
       step = "provider-session-cleanup";
       await this.lifecycle.providerSessions.cleanupDanglingSessionsOnWake(sandboxId);
+      if (this.config.bouncer?.enabled) {
+        step = "bouncer-reissue";
+        await this.lifecycle.provisionBouncerInSandbox(sandboxId, Math.floor(Date.now() / 1000));
+      }
       step = "resume";
 
       await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
@@ -8794,6 +8850,41 @@ export class HubServer {
 
   private async doDestroyHubSandbox(sb: HubSandboxRecord, reason: string, pull: boolean): Promise<void> {
     const sandboxId = sb.sandboxId;
+    if (this.lifecycle.deletionGate && reason !== "data-expired") {
+      const trigger: DeletionTrigger = reason.includes("force")
+        ? "force-reset"
+        : reason.includes("settle")
+          ? reason.includes("auto")
+            ? "auto-settle"
+            : "explicit-settle"
+          : reason.includes("auto-archive")
+            ? "auto-archive"
+            : reason.includes("max-sleeping")
+              ? "max-sleeping-hours"
+              : "archive";
+      const proj = this.state.getAllProjects(this.config)[sb.project];
+      const decision = await this.lifecycle.deletionGate.authorize({
+        sandboxId,
+        machineClass: "user-work",
+        trigger,
+        project: sb.project,
+        threadIds: [...sb.threadIds],
+        workdir: proj?.workdir,
+        reachable: sb.phase === "running",
+      });
+      if (!decision.allowed) {
+        console.warn(`[hub] deletion gate blocked destroy of ${sandboxId} (reason=${reason}): ${decision.reason} -> parking instead`);
+        if (sb.phase === "running") {
+          await this.sleepHubSandbox(sandboxId, {
+            park: { trigger: `deletion-blocked:${decision.reason}` },
+            reason: `deletion-blocked:${decision.reason}`,
+          }).catch((err) => {
+            console.warn(`[hub] failed to park deletion-blocked sandbox ${sandboxId}: ${redactForLog(err)}`);
+          });
+        }
+        return;
+      }
+    }
     console.log(`[hub] destroying sandbox ${sandboxId} (project=${sb.project}, reason=${reason})`);
 
     // Best effort and bounded: usage disappears with the VM, while the CLI may have refreshed a

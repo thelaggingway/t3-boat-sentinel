@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
+import type { BouncerConfig } from "./bouncer.ts";
+import { DEFAULT_DELETION_GATE_CONFIG, type DeletionGateConfig } from "./deletion-gate.ts";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
 import { normalizeAutoKillRunawayConfig, type AutoKillRunawayConfig, type ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
@@ -764,6 +766,8 @@ export interface ProjectConfig {
   syncToRemoteOnStart?: boolean;
   /** Overrides the top-level `git` identity for this project's VMs (field by field). */
   git?: GitIdentityConfig;
+  /** Provisioning mode: `"snapshot"` (default per-project snapshot) or `"base-only"` (always boot from `baseSnapshot` and clone deterministically). */
+  provisioningMode?: "snapshot" | "base-only";
 }
 
 export interface InjectFileConfig {
@@ -902,6 +906,12 @@ export type SandboxProviderConfig =
       sizeMap?: Record<string, string | { vcpus: number; memMiB: number }>;
       /** Idle auto-suspend in whole minutes: 5-30, or 0 where the InstaBox plan allows always-on. */
       idleSuspendMinutes?: number;
+      /** Legacy Vault injection toggle (`false` disables Vault on every create; bakes always force `false`). */
+      vault?: boolean;
+      /** Org Secret selection for chat VMs (`"none"`, `"all"`, or secret names like `["CLAUDE_CODE_OAUTH_TOKEN"]`). Bakes always force `[]`. */
+      secrets?: string[] | "all" | "none";
+      /** Optional separate InstaBox API key holding `machines:delete` so the runtime key can omit deletion scope. */
+      deleteApiKey?: string;
     };
 
 export interface CloudflareAccessConfig {
@@ -1020,6 +1030,8 @@ export interface BoatConfig {
   reaperIntervalSecs: number;
   /** Safety cap in hours for sleeping sandboxes (0 = disabled, default 0 to prevent surprise data loss). */
   maxSleepingHours: number;
+  /** Optional global default provisioning mode (`"snapshot"` or `"base-only"`). */
+  provisioningMode?: "snapshot" | "base-only";
   sandboxPrefix: string;
   /** Optional files on sentinel uploaded into every spawned VM (never frozen into golden snapshots). */
   injectFiles: InjectFileConfig[];
@@ -1125,6 +1137,16 @@ export interface SentinelConfig {
   git?: GitIdentityConfig;
   /** Optional global OmarAlex24/ci-cache defaults (Worker URL, 0600 keys.env path, pinned installer ref). */
   ciCache?: CiCacheGlobalConfig;
+  /** Optional delegated self-hosted Bouncer config for per-VM short-lived credentials. */
+  bouncer?: BouncerConfig;
+  /** Optional publication-safe deletion gate config (quarantine/verified modes + orphan protection). */
+  deletionGate?: DeletionGateConfig;
+  /** Optional Codex quiet-window pre-refresher config (refreshes stored auth.json when 0 VMs are running). */
+  codexPreRefresh?: {
+    enabled: boolean;
+    maxAgeDays?: number;
+    codexBin?: string;
+  };
   slots: SlotConfig[];
   projects: Record<string, ProjectConfig>;
 }
@@ -1405,14 +1427,37 @@ export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider
         throw new Error(`Config invalid: ${pathPrefix}.baseUrl must use https:// (http:// is allowed only for localhost/127.0.0.1)`);
       }
     }
+    let vault: boolean | undefined;
+    if (raw.vault !== undefined) {
+      if (typeof raw.vault !== "boolean") {
+        throw new Error(`Config invalid: ${pathPrefix}.vault must be true or false for the instabox provider`);
+      }
+      vault = raw.vault;
+    }
+    let secrets: string[] | "all" | "none" | undefined;
+    if (raw.secrets !== undefined) {
+      if (raw.secrets === "all" || raw.secrets === "none") {
+        secrets = raw.secrets;
+      } else if (Array.isArray(raw.secrets) && raw.secrets.every((s) => typeof s === "string" && s.trim().length > 0)) {
+        secrets = raw.secrets.map((s) => (s as string).trim());
+      } else {
+        throw new Error(`Config invalid: ${pathPrefix}.secrets must be "all", "none", or an array of secret names`);
+      }
+    }
+    const rawDelKey = typeof raw.deleteApiKey === "string" ? raw.deleteApiKey.trim() : "";
+    const deleteApiKey =
+      rawDelKey && !/^\$\{[A-Z0-9_]+\}$/.test(rawDelKey) ? rawDelKey : (process.env.INSTABOX_DELETE_API_KEY ?? "").trim() || undefined;
     return {
       type: "instabox",
       apiKey,
+      ...(deleteApiKey ? { deleteApiKey } : {}),
       ...(baseUrl ? { baseUrl } : {}),
       ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
       ...(portAccess ? { portAccess } : {}),
       ...(Object.keys(sizeMap).length > 0 ? { sizeMap } : {}),
       ...(idleSuspendMinutes !== undefined ? { idleSuspendMinutes } : {}),
+      ...(vault !== undefined ? { vault } : {}),
+      ...(secrets !== undefined ? { secrets } : {}),
     };
   }
   if (raw.type === "boat-api") {
@@ -1474,6 +1519,7 @@ const BOAT_CONFIG_KEYS = [
   "parkedTtlHours",
   "reaperIntervalSecs",
   "maxSleepingHours",
+  "provisioningMode",
   "sandboxPrefix",
   "injectFiles",
   "syncDirs",
@@ -1697,6 +1743,16 @@ function parseBoatConfig(rawValue: unknown, pathPrefix: string, base?: BoatConfi
     parkedTtlHours,
     reaperIntervalSecs,
     maxSleepingHours,
+    ...(raw.provisioningMode !== undefined || base?.provisioningMode !== undefined
+      ? {
+          provisioningMode: enumField(
+            raw.provisioningMode,
+            `${pathPrefix}.provisioningMode`,
+            ["snapshot", "base-only"] as const,
+            base?.provisioningMode ?? "snapshot",
+          ),
+        }
+      : {}),
     sandboxPrefix,
     injectFiles:
       raw.injectFiles !== undefined ? parseInjectFiles(raw.injectFiles, `${pathPrefix}.injectFiles`) : [...(base?.injectFiles ?? [])],
@@ -2459,6 +2515,9 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   const wakePolicy = parsed.wakePolicy === "on-connect" ? "on-connect" : "manual";
   const git = parseGitIdentityConfig(parsed.git, "git");
   const ciCache = parseCiCacheGlobalConfig((parsed as Record<string, unknown>).ciCache, "ciCache");
+  const bouncer = parseBouncerConfig((parsed as Record<string, unknown>).bouncer);
+  const deletionGate = parseDeletionGateConfig((parsed as Record<string, unknown>).deletionGate);
+  const codexPreRefresh = parseCodexPreRefreshConfig((parsed as Record<string, unknown>).codexPreRefresh);
 
   const slots = Array.isArray(parsed.slots) ? parsed.slots : [];
   if (slots.length === 0 && !hub && !environments) {
@@ -2569,6 +2628,9 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     wakePolicy,
     ...(git ? { git } : {}),
     ...(ciCache ? { ciCache } : {}),
+    ...(bouncer ? { bouncer } : {}),
+    ...(deletionGate ? { deletionGate } : {}),
+    ...(codexPreRefresh ? { codexPreRefresh } : {}),
     slots,
     projects,
   };
@@ -2899,4 +2961,115 @@ function requireSecret(val: unknown, name: string): string {
     throw new Error(`Config "${name}" references unset environment variable ${s}`);
   }
   return s;
+}
+
+function parseBouncerConfig(raw: unknown): BouncerConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error('Config "bouncer" must be an object');
+  }
+  const r = raw as Record<string, unknown>;
+  const enabled = r.enabled !== false;
+  const project = requireString(r.project, "bouncer.project");
+  const controlKeyFile = expandLocalHome(requireString(r.controlKeyFile, "bouncer.controlKeyFile"));
+  const reverseUrl = requireString(r.reverseUrl, "bouncer.reverseUrl").replace(/\/+$/, "");
+  if (!reverseUrl.startsWith("https://")) {
+    throw new Error('Config "bouncer.reverseUrl" must be an https:// URL');
+  }
+  const proxyUrl = typeof r.proxyUrl === "string" && r.proxyUrl.trim() ? r.proxyUrl.trim().replace(/\/+$/, "") : undefined;
+  if (proxyUrl && !proxyUrl.startsWith("https://")) {
+    throw new Error('Config "bouncer.proxyUrl" must be an https:// URL');
+  }
+  const tokenTtlSecs = r.tokenTtlSecs !== undefined ? Number(r.tokenTtlSecs) : undefined;
+  if (tokenTtlSecs !== undefined && (!Number.isInteger(tokenTtlSecs) || tokenTtlSecs < 60)) {
+    throw new Error('Config "bouncer.tokenTtlSecs" must be an integer >= 60');
+  }
+  let placeholders: Record<string, string> | undefined;
+  if (r.placeholders !== undefined) {
+    if (!r.placeholders || typeof r.placeholders !== "object" || Array.isArray(r.placeholders)) {
+      throw new Error('Config "bouncer.placeholders" must be an object');
+    }
+    placeholders = {};
+    for (const [k, v] of Object.entries(r.placeholders as Record<string, unknown>)) {
+      if (typeof v !== "string" || !v.trim()) throw new Error(`Config "bouncer.placeholders.${k}" must be a non-empty string`);
+      placeholders[k] = v.trim();
+    }
+  }
+  const reverseSecrets = Array.isArray(r.reverseSecrets) ? r.reverseSecrets.map(String) : undefined;
+  if (reverseSecrets?.includes("CLAUDE_CODE_OAUTH_TOKEN")) {
+    throw new Error(
+      'Config "bouncer.reverseSecrets" must not include CLAUDE_CODE_OAUTH_TOKEN; use provider.secrets (InstaBox Org Secrets --ai anthropic) directly',
+    );
+  }
+  const shims = Array.isArray(r.shims) ? r.shims.map(String) : undefined;
+  let bifrost: BouncerConfig["bifrost"];
+  if (r.bifrost !== undefined) {
+    if (!r.bifrost || typeof r.bifrost !== "object" || Array.isArray(r.bifrost)) {
+      throw new Error('Config "bouncer.bifrost" must be an object');
+    }
+    const bf = r.bifrost as Record<string, unknown>;
+    bifrost = {
+      secretName: requireString(bf.secretName, "bouncer.bifrost.secretName"),
+      ...(typeof bf.placeholder === "string" && bf.placeholder.trim() ? { placeholder: bf.placeholder.trim() } : {}),
+      ...(typeof bf.providerId === "string" && bf.providerId.trim() ? { providerId: bf.providerId.trim() } : {}),
+      ...(Array.isArray(bf.models) ? { models: bf.models.map(String) } : {}),
+    };
+  }
+  return {
+    enabled,
+    project,
+    controlKeyFile,
+    reverseUrl,
+    ...(proxyUrl ? { proxyUrl } : {}),
+    ...(tokenTtlSecs !== undefined ? { tokenTtlSecs } : {}),
+    ...(typeof r.githubSecretName === "string" && r.githubSecretName.trim() ? { githubSecretName: r.githubSecretName.trim() } : {}),
+    ...(placeholders ? { placeholders } : {}),
+    ...(reverseSecrets ? { reverseSecrets } : {}),
+    ...(bifrost ? { bifrost } : {}),
+    ...(shims ? { shims } : {}),
+  };
+}
+
+function parseDeletionGateConfig(raw: unknown): DeletionGateConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error('Config "deletionGate" must be an object');
+  }
+  const r = raw as Record<string, unknown>;
+  const mode = r.mode === undefined ? DEFAULT_DELETION_GATE_CONFIG.mode : r.mode;
+  if (mode !== "quarantine" && mode !== "verified") {
+    throw new Error('Config "deletionGate.mode" must be "quarantine" or "verified"');
+  }
+  const rawDelKey = typeof r.deleteApiKey === "string" ? r.deleteApiKey.trim() : "";
+  const deleteApiKey =
+    rawDelKey && !/^\$\{[A-Z0-9_]+\}$/.test(rawDelKey) ? rawDelKey : (process.env.INSTABOX_DELETE_API_KEY ?? "").trim() || undefined;
+  return {
+    mode,
+    quarantineOrphans: typeof r.quarantineOrphans === "boolean" ? r.quarantineOrphans : DEFAULT_DELETION_GATE_CONFIG.quarantineOrphans,
+    allowVerifiedArchiveDelete:
+      typeof r.allowVerifiedArchiveDelete === "boolean"
+        ? r.allowVerifiedArchiveDelete
+        : DEFAULT_DELETION_GATE_CONFIG.allowVerifiedArchiveDelete,
+    ...(deleteApiKey ? { deleteApiKey } : {}),
+  };
+}
+
+function parseCodexPreRefreshConfig(
+  raw: unknown,
+): { enabled: boolean; maxAgeDays?: number; codexBin?: string } | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error('Config "codexPreRefresh" must be an object');
+  }
+  const r = raw as Record<string, unknown>;
+  const enabled = r.enabled !== false;
+  const maxAgeDays = r.maxAgeDays !== undefined ? Number(r.maxAgeDays) : undefined;
+  if (maxAgeDays !== undefined && (!Number.isFinite(maxAgeDays) || maxAgeDays <= 0)) {
+    throw new Error('Config "codexPreRefresh.maxAgeDays" must be a positive number');
+  }
+  return {
+    enabled,
+    ...(maxAgeDays !== undefined ? { maxAgeDays } : {}),
+    ...(typeof r.codexBin === "string" && r.codexBin.trim() ? { codexBin: r.codexBin.trim() } : {}),
+  };
 }

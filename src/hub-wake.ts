@@ -40,7 +40,7 @@ export function wakeBackoffMs(attempts: number, baseMs: number, maxMs: number): 
   return Math.min(baseMs * 2 ** exp, maxMs);
 }
 
-const SECRET_PREFIXES = /\b(?:ksb1_|t3llm_|t3s_|tskey-|sk-|xox[a-z]-|gh[pousr]_|glpat-)[A-Za-z0-9_\-.]+/g;
+const SECRET_PREFIXES = /\b(?:ksb1_|t3llm_|t3s_|tskey-|sk-|xox[a-z]-|gh[pousr]_|glpat-|gwt1\.)[A-Za-z0-9_\-.]+/g;
 
 /**
  * One-line reason safe to log and show: drops URL paths and queries, known token shapes, `NAME=value`
@@ -57,6 +57,7 @@ export function redactForLog(err: unknown, maxLength = 240): string {
       return "[url]";
     }
   });
+  s = s.replace(/\/t\/[^/\s"'<>`]+/g, "/t/[redacted]");
   s = s.replace(SECRET_PREFIXES, "[redacted]");
   s = s.replace(/\b([A-Z][A-Z0-9_]{1,})=("[^"]*"|'[^']*'|\S+)/g, "$1=[redacted]");
   s = s.replace(

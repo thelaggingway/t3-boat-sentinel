@@ -76,6 +76,8 @@ export type InstaBoxSizeMapEntry = InstaBoxSizeSpec | string;
 
 export interface InstaBoxProviderOptions {
   apiKey: string;
+  /** Optional separate API key holding `machines:delete` so the runtime key can omit deletion scope. */
+  deleteApiKey?: string;
   /** API host. Both `https://api.instabox.sh` and `.../v1` are accepted. */
   baseUrl?: string;
   templateId?: string;
@@ -85,6 +87,10 @@ export interface InstaBoxProviderOptions {
   sizeMap?: Record<string, InstaBoxSizeMapEntry>;
   /** InstaBox accepts 5-30 whole minutes, or 0 where the plan permits always-on. */
   idleSuspendMinutes?: number;
+  /** Legacy Vault injection toggle (`false` sends `vault: false` on every create; bakes always force `false`). */
+  vault?: boolean;
+  /** Org Secret selection for chat VMs (`"none"`, `"all"`, or secret names like `["CLAUDE_CODE_OAUTH_TOKEN"]`). Bakes always force `[]`. */
+  secrets?: string[] | "all" | "none";
   fetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   operationTimeoutMs?: number;
@@ -194,6 +200,9 @@ export class InstaBoxProvider implements SandboxProvider {
   private readonly portAccess: "private" | "public";
   private readonly sizeMap: Record<string, InstaBoxSizeMapEntry>;
   private readonly idleSuspendMinutes?: number;
+  private readonly vault?: boolean;
+  private readonly secrets?: string[] | "all" | "none";
+  private readonly deleteApiKey?: string;
   private readonly fetchImpl: FetchLike;
   private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly operationTimeoutMs: number;
@@ -216,6 +225,9 @@ export class InstaBoxProvider implements SandboxProvider {
       throw new Error("instabox idleSuspendMinutes must be 0 or a whole number from 5 through 30");
     }
     this.idleSuspendMinutes = opts.idleSuspendMinutes;
+    this.vault = opts.vault;
+    this.secrets = opts.secrets;
+    this.deleteApiKey = opts.deleteApiKey?.trim() || undefined;
     this.fetchImpl = opts.fetch ?? fetch;
     this.sleepImpl = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.operationTimeoutMs = opts.operationTimeoutMs ?? 10 * 60_000;
@@ -575,6 +587,26 @@ export class InstaBoxProvider implements SandboxProvider {
       body.autoSuspendAfterSeconds = Math.round(this.idleSuspendMinutes * 60);
     }
 
+    const isBakeBuilder = opts.labels?.["t3-sentinel-purpose"] === "bake";
+    if (isBakeBuilder) {
+      body.vault = false;
+      body.secrets = [];
+      body.envSecrets = [];
+    } else {
+      if (this.vault !== undefined) {
+        body.vault = this.vault;
+      } else if (this.secrets !== undefined) {
+        body.vault = false;
+      }
+      if (this.secrets === "none") {
+        body.secrets = [];
+      } else if (this.secrets === "all") {
+        body.secrets = "all";
+      } else if (Array.isArray(this.secrets)) {
+        body.secrets = [...this.secrets];
+      }
+    }
+
     let res: { status: number; headers: Headers; data: InstaBoxOperation | null };
     try {
       res = await this.requestIdempotent<InstaBoxOperation>("POST", "/machines", {
@@ -632,10 +664,12 @@ export class InstaBoxProvider implements SandboxProvider {
     const deadline = Date.now() + this.operationTimeoutMs;
     for (;;) {
       try {
+        const deleteHeaders: Record<string, string> = {
+          "X-Confirm-Delete": id,
+          ...(this.deleteApiKey ? { "X-API-Key": this.deleteApiKey } : {}),
+        };
         const res = await this.requestIdempotent<InstaBoxOperation>("DELETE", `/machines/${encodeURIComponent(id)}`, {
-          headers: {
-            "X-Confirm-Delete": id,
-          },
+          headers: deleteHeaders,
           allowStatuses: [404],
         });
         if (res.status === 404) return;

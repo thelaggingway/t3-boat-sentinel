@@ -122,11 +122,14 @@ export function createSandboxProvider(
   if (prov.type === "instabox") {
     return new InstaBoxProvider({
       apiKey: prov.apiKey,
+      deleteApiKey: prov.deleteApiKey ?? config.deletionGate?.deleteApiKey,
       baseUrl: prov.baseUrl,
       templateId: prov.templateId,
       portAccess: prov.portAccess ?? config.boat.hostVisibility,
       sizeMap: prov.sizeMap,
       idleSuspendMinutes: prov.idleSuspendMinutes,
+      vault: prov.vault,
+      secrets: prov.secrets,
     });
   }
   throw new Error(`Unsupported sandbox provider type: "${String((prov as { type?: unknown }).type)}"`);

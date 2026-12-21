@@ -1577,3 +1577,59 @@ describe("guest /data filesystem growth script", () => {
     expect(xfs).toMatchObject({ stdout: "fs:skip:fstype-xfs", exitCode: 0 });
   });
 });
+
+describe("InstaBoxProvider vault, org secrets, bake isolation, and separate delete key", () => {
+  test("chat VMs send vault: false + configured secrets; bake builders always force vault: false and empty secrets; delete uses deleteApiKey", async () => {
+    const calls: Array<{ method: string; path: string; apiKey: string | null; body: unknown }> = [];
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const headers = new Headers(init?.headers);
+      const rawBody = typeof init?.body === "string" ? init.body : undefined;
+      const body = rawBody ? JSON.parse(rawBody) : undefined;
+      calls.push({ method: init?.method ?? "GET", path: url.pathname, apiKey: headers.get("X-API-Key"), body });
+
+      if (init?.method === "POST" && url.pathname === "/v1/machines") {
+        return new Response(JSON.stringify({ id: "op_1", state: "succeeded", machineId: "m_1" }), { status: 202 });
+      }
+      if (url.pathname === "/v1/machines/m_1" && (init?.method ?? "GET") === "GET") {
+        return new Response(
+          JSON.stringify({ id: "m_1", name: "test", state: "running", runtime: { ready: true } }),
+          { status: 200 },
+        );
+      }
+      if (init?.method === "POST" && url.pathname === "/v1/machines/m_1/exec") {
+        return new Response(JSON.stringify({ exitCode: 0, stdout: "", stderr: "" }), { status: 200 });
+      }
+      if (init?.method === "DELETE" && url.pathname === "/v1/machines/m_1") {
+        return new Response(JSON.stringify({ id: "op_del", state: "succeeded", machineId: "m_1" }), { status: 202 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    const provider = new InstaBoxProvider({
+      apiKey: "ibk_runtime",
+      deleteApiKey: "ibk_delete_only",
+      templateId: "universal",
+      vault: false,
+      secrets: ["CLAUDE_CODE_OAUTH_TOKEN"],
+      fetch: fakeFetch,
+      sleep: async () => {},
+    });
+
+    await provider.create({ name: "chat-1", size: "default" });
+    await provider.create({ name: "bake-1", size: "default", labels: { "t3-sentinel-purpose": "bake" } });
+    await provider.delete("m_1");
+
+    const createCalls = calls.filter((c) => c.method === "POST" && c.path === "/v1/machines");
+    expect(createCalls).toHaveLength(2);
+    expect(createCalls[0]!.apiKey).toBe("ibk_runtime");
+    expect(createCalls[0]!.body).toMatchObject({ vault: false, secrets: ["CLAUDE_CODE_OAUTH_TOKEN"] });
+
+    // Bake builder strictly strips vault + secrets + envSecrets
+    expect(createCalls[1]!.body).toMatchObject({ vault: false, secrets: [], envSecrets: [] });
+
+    // Delete uses the separate deleteApiKey
+    const delCall = calls.find((c) => c.method === "DELETE" && c.path === "/v1/machines/m_1");
+    expect(delCall?.apiKey).toBe("ibk_delete_only");
+  });
+});
