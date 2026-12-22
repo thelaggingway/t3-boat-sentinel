@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -103,9 +103,27 @@ describe("bouncer ephemeral /dev/shm bootstrap", () => {
     expect(files.envSystemd).toContain('GIT_CONFIG_GLOBAL="/dev/shm/.t3-sentinel-auth/bouncer/gitconfig"');
     expect(files.envSystemd).toContain('OPENCODE_CONFIG="/dev/shm/.t3-sentinel-auth/bouncer/opencode.json"');
 
-    // Ephemeral gitconfig preserves ~/.gitconfig via include and rewrites github.com in tmpfs only
+    // Ephemeral gitconfig preserves ~/.gitconfig via include, rewrites github.com in tmpfs only,
+    // and double-quotes the shell credential helper so git does not treat `;` as a comment.
     expect(files.gitconfig).toContain("path = ~/.gitconfig");
     expect(files.gitconfig).toContain("https://bouncer.laggingway.com/t/gwt1.payload.sig/p/GH_TOKEN/");
+    expect(files.gitconfig).toContain('[credential "https://bouncer.laggingway.com"]');
+    expect(files.gitconfig).toContain('helper = "!f() { case $1 in get)');
+    const tmpDir = mkdtempSync(join(tmpdir(), "t3s-bouncer-git-"));
+    try {
+      const cfgFile = join(tmpDir, "gitconfig");
+      writeFileSync(cfgFile, files.gitconfig!, { mode: 0o600 });
+      const res = Bun.spawnSync(["git", "credential", "fill"], {
+        env: { ...process.env, GIT_CONFIG_GLOBAL: cfgFile, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+        stdin: Buffer.from("protocol=https\nhost=bouncer.laggingway.com\npath=t/gwt1.payload.sig/p/GH_TOKEN/owner/repo.git\n\n"),
+      });
+      expect(res.exitCode).toBe(0);
+      const out = res.stdout.toString();
+      expect(out).toContain("username=x-access-token");
+      expect(out).toContain("password=gw_ph_GH_TOKEN");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
 
     // OpenCode and Pi reference placeholders + Bifrost reverse URL + x-bf-vk header
     expect(files.opencodeJson).toContain("{env:BIFROST_API_KEY}");

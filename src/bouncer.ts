@@ -398,14 +398,17 @@ export function buildBouncerBootstrapFiles(
   let gitconfig: string | null = null;
   if (ghSecret) {
     const gitReverseUrl = `${reverseBase}/t/${token}/p/${ghSecret}/`;
+    const ghPh = placeholderFor(cfg, ghSecret);
+    const reverseOrigin = new URL(reverseBase).origin;
     // Include ~/.gitconfig first so user.name/user.email are kept, while keeping the token strictly in tmpfs.
+    // Note: gitconfig treats unquoted `;` as an inline comment, so the shell helper MUST be double-quoted.
     gitconfig = [
       "[include]",
       "\tpath = ~/.gitconfig",
       `[url "${gitReverseUrl}"]`,
       "\tinsteadOf = https://github.com/",
-      "[credential]",
-      `\thelper = !f() { echo username=x-access-token; echo password=\${${ghSecret}}; }; f`,
+      `[credential "${reverseOrigin}"]`,
+      `\thelper = "!f() { case $1 in get) echo username=x-access-token; echo password=\${${ghSecret}:-${ghPh}};; esac; }; f"`,
       "",
     ].join("\n");
     envEntries.set("GIT_CONFIG_GLOBAL", `${dir}/gitconfig`);
