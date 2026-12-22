@@ -1,5 +1,6 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { BOUNCER_TMPFS_DIR } from "./bouncer.ts";
 import { shellQuote } from "./providers/boat-api.ts";
 import type { SandboxProvider } from "./providers/types.ts";
 
@@ -97,8 +98,10 @@ export const DEFAULT_DELETION_GATE_CONFIG: DeletionGateConfig = {
  * - `origin` remote exists and `git ls-remote --heads origin <branch>` matches local `HEAD` SHA.
  */
 export function buildPublicationVerificationScript(workdir: string): string {
+  const bouncerEnv = `${BOUNCER_TMPFS_DIR}/env.sh`;
   return [
     "set -euo pipefail",
+    `if [ -r ${shellQuote(bouncerEnv)} ]; then . ${shellQuote(bouncerEnv)}; fi`,
     `WD=${shellQuote(workdir)}`,
     'if [ ! -d "$WD" ]; then echo "FAIL:missing-workdir"; exit 20; fi',
     'cd "$WD"',

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   PublicationDeletionGate,
+  buildPublicationVerificationScript,
   parsePublicationVerificationOutput,
   type DeletionGateConfig,
 } from "./deletion-gate.ts";
@@ -116,6 +117,10 @@ describe("PublicationDeletionGate", () => {
       const stored = JSON.parse(readFileSync(recPath, "utf8")) as { remoteSha: string; branch: string };
       expect(stored.remoteSha).toBe(sha);
       expect(stored.branch).toBe("t3/abc");
+
+      // Verification script must source ephemeral Bouncer env so private-repo git ls-remote authenticates in non-interactive exec
+      const script = buildPublicationVerificationScript("/data/home/demo");
+      expect(script).toContain("/dev/shm/.t3-sentinel-auth/bouncer/env.sh");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
