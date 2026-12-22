@@ -12,6 +12,7 @@ import {
   buildBouncerInstallScript,
 } from "./bouncer.ts";
 import { PublicationDeletionGate } from "./deletion-gate.ts";
+import { redactForLog } from "./hub-wake.ts";
 import { defaultPreviewAllowedHosts } from "./providers/index.ts";
 import {
   asSandboxProvider,
@@ -1928,7 +1929,7 @@ export class LifecycleManager {
       } catch (err) {
         gitCheckout = { status: "failed", reason: "recovery-failed" };
         reportGitCheckout();
-        throw err;
+        throw new Error(redactForLog(err, 400));
       }
       repoSyncMs = Date.now() - cloneStartedAt;
       reportGitCheckout();
