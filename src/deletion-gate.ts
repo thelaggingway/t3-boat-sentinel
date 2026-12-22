@@ -1,6 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BOUNCER_TMPFS_DIR } from "./bouncer.ts";
+import { redactForLog } from "./hub-wake.ts";
 import { shellQuote } from "./providers/boat-api.ts";
 import type { SandboxProvider } from "./providers/types.ts";
 
@@ -115,7 +116,7 @@ export function buildPublicationVerificationScript(workdir: string): string {
     'BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"',
     'if [ -z "$BRANCH" ]; then echo "FAIL:detached-head"; exit 24; fi',
     'LOCAL_SHA="$(git rev-parse HEAD)"',
-    'REMOTE_URL="$(git remote get-url origin 2>/dev/null || true)"',
+    'REMOTE_URL="$(git config --get remote.origin.url 2>/dev/null || git remote get-url origin 2>/dev/null || true)"',
     'if [ -z "$REMOTE_URL" ]; then echo "FAIL:no-origin-remote"; exit 25; fi',
     'REMOTE_LINE="$(git ls-remote --heads origin "refs/heads/$BRANCH" | head -n 1 || true)"',
     'REMOTE_SHA="$(printf "%s" "$REMOTE_LINE" | awk "{print \\$1}")"',
@@ -258,7 +259,7 @@ export class PublicationDeletionGate {
       project: req.project ?? "unknown",
       threadIds: req.threadIds ?? [],
       workdir: req.workdir,
-      remoteUrl: parsed.remoteUrl,
+      remoteUrl: redactForLog(parsed.remoteUrl, 500),
       branch: parsed.branch,
       localSha: parsed.localSha,
       remoteSha: parsed.remoteSha,
