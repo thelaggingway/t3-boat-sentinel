@@ -195,4 +195,65 @@ describe("PublicationDeletionGate", () => {
         .ok,
     ).toBe(false);
   });
+
+  test("buildPublicationVerificationScript verifies pushed thread branches on --single-branch clones and blocks unpushed commits", () => {
+    const root = mkdtempSync(join(tmpdir(), "t3s-delgate-git-"));
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    const runGit = (cwd: string, args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd, env: gitEnv });
+      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString()}`);
+      return r.stdout.toString().trim();
+    };
+    try {
+      const bare = join(root, "origin.git");
+      const seed = join(root, "seed");
+      const clone = join(root, "clone");
+      runGit(root, ["init", "--bare", bare]);
+      runGit(root, ["clone", bare, seed]);
+      runGit(seed, ["config", "user.name", "Test"]);
+      runGit(seed, ["config", "user.email", "test@example.com"]);
+      Bun.write(join(seed, "README.md"), "hello\n");
+      runGit(seed, ["add", "README.md"]);
+      runGit(seed, ["commit", "-m", "init"]);
+      runGit(seed, ["push", "-u", "origin", "HEAD"]);
+
+      // Single-branch clone + new thread branch (exact base-only provisioning pattern)
+      runGit(root, ["clone", "--single-branch", bare, clone]);
+      runGit(clone, ["config", "user.name", "Test"]);
+      runGit(clone, ["config", "user.email", "test@example.com"]);
+      runGit(clone, ["checkout", "-B", "t3/abc123"]);
+      Bun.write(join(clone, "work.txt"), "done\n");
+      runGit(clone, ["add", "work.txt"]);
+      runGit(clone, ["commit", "-m", "thread work"]);
+
+      const script = buildPublicationVerificationScript(clone);
+      // Before push: must fail (branch-not-on-remote)
+      const before = Bun.spawnSync(["bash", "-c", script], { env: gitEnv });
+      expect(before.exitCode).not.toBe(0);
+      expect(before.stdout.toString()).toContain("FAIL:branch-not-on-remote:t3/abc123");
+
+      // After push: must pass even though --single-branch fetch refspec doesn't create refs/remotes/origin/t3/abc123
+      runGit(clone, ["push", "-u", "origin", "t3/abc123"]);
+      const after = Bun.spawnSync(["bash", "-c", script], { env: gitEnv });
+      expect(after.exitCode).toBe(0);
+      const parsed = parsePublicationVerificationOutput(after.stdout.toString(), after.exitCode);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.branch).toBe("t3/abc123");
+        expect(parsed.localSha).toBe(parsed.remoteSha);
+      }
+
+      // Second unpushed branch must STILL fail closed
+      runGit(clone, ["checkout", "-b", "t3/extra-unpushed"]);
+      Bun.write(join(clone, "extra.txt"), "wip\n");
+      runGit(clone, ["add", "extra.txt"]);
+      runGit(clone, ["commit", "-m", "wip"]);
+      runGit(clone, ["checkout", "t3/abc123"]);
+      const extra = Bun.spawnSync(["bash", "-c", script], { env: gitEnv });
+      expect(extra.exitCode).not.toBe(0);
+      expect(extra.stdout.toString()).toContain("FAIL:unpushed-commits");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

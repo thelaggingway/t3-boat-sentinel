@@ -117,12 +117,14 @@ export function buildPublicationVerificationScript(workdir: string): string {
     'LOCAL_SHA="$(git rev-parse HEAD)"',
     'REMOTE_URL="$(git remote get-url origin 2>/dev/null || true)"',
     'if [ -z "$REMOTE_URL" ]; then echo "FAIL:no-origin-remote"; exit 25; fi',
-    'UNPUSHED="$(git log --branches --not --remotes --oneline)"',
-    'if [ -n "$UNPUSHED" ]; then echo "FAIL:unpushed-commits"; exit 26; fi',
     'REMOTE_LINE="$(git ls-remote --heads origin "refs/heads/$BRANCH" | head -n 1 || true)"',
     'REMOTE_SHA="$(printf "%s" "$REMOTE_LINE" | awk "{print \\$1}")"',
     'if [ -z "$REMOTE_SHA" ]; then echo "FAIL:branch-not-on-remote:$BRANCH"; exit 27; fi',
     'if [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then echo "FAIL:remote-sha-mismatch:$LOCAL_SHA!=$REMOTE_SHA"; exit 28; fi',
+    // Check all other local branches against both refs/remotes/* and the freshly remote-verified REMOTE_SHA
+    // (handles `--single-branch` clones whose `remote.origin.fetch` only tracks the default branch).
+    'UNPUSHED="$(git log --branches --not --remotes "$REMOTE_SHA" --oneline)"',
+    'if [ -n "$UNPUSHED" ]; then echo "FAIL:unpushed-commits"; exit 26; fi',
     'printf "OK\\nBRANCH=%s\\nLOCAL_SHA=%s\\nREMOTE_SHA=%s\\nREMOTE_URL=%s\\n" "$BRANCH" "$LOCAL_SHA" "$REMOTE_SHA" "$REMOTE_URL"',
   ].join("\n");
 }
