@@ -1,4 +1,7 @@
-# t3-sentinel
+# t3-instabox-sentinel
+
+> **InstaBox + Bouncer + Subscription-First Auth Fork** of [`OmarAlex24/t3-boat-sentinel`](https://github.com/OmarAlex24/t3-boat-sentinel).
+> Read the full setup & architecture guide in [**`docs/INSTABOX-BOUNCER.md`**](docs/INSTABOX-BOUNCER.md) — covers `base-only` InstaBox provisioning, subscription-first auth (Claude Max via InstaBox Org Secrets, isolated Antigravity/Codex session capture + quiet pre-refresher, Pi/OpenCode/GitHub via delegated Ed25519 [Bouncer](https://github.com/thelaggingway/bouncer) on `:8443` + local loopback Bifrost), fail-closed publication-verified deletion with scope-split InstaBox keys, and the 8–10 VM concurrency canary.
 
 ![t3-sentinel — 1 T3 Code chat = 1 disposable sandbox VM](docs/banner-boat.png)
 
