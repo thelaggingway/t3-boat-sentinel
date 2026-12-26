@@ -27,8 +27,10 @@ Keys live in `~/.config/capy-instabox/` and the connector token in
 `~/.local/state/capy-instabox` across updates: it pins machine IDs and maps project
 snapshot references to immutable provider IDs. Snapshots include **all guest storage**.
 Do not add personal logins, grant personal data access or enable untrusted routes.
-For 2, 4, 8 and 16 vCPUs, Capy's 4 GiB per CPU requests use InstaBox's 2 GiB per CPU
-at the same CPU count. A 4 CPU / 16 GiB selection (including Verify) gets **4 CPU / 8 GiB**.
+For fresh, unlocked creates with 2, 4, 8 or 16 vCPUs, a 4 GiB per CPU dispatch request
+uses InstaBox's 2 GiB per CPU at the same CPU count. A 4 CPU / 16 GiB dispatch (as seen
+in Verify) requests **4 CPU / 8 GiB**. The project setting is not proof of the dispatch
+values. Check actual resources on the provider; wakes do not resize existing VMs.
 Other sizes pass through and must be supported by the workspace.
 Size-locked snapshots restore at the source size. There is no automatic disk growth.
 Ending a sandbox deletes its disk, including unpushed changes.

@@ -43,7 +43,9 @@ Never paste keys into chat, shell arguments or logs. **Active** means the servic
 
 ## 4. Test one thread before changing defaults
 
-Select **Machine → Docks → your Dock**. The project’s Machine setting controls size. This adapter keeps CPU count and uses **2 GiB per CPU** for standard requests: Medium → 2/4, Large → 4/8, Ultra → 8/16, Hyper → 16/32 (CPU/GiB). Check your plan first. Cloud fallback can consume Capy machine minutes.
+Select **Machine → Docks → your Dock**. **Check actual resources in InstaBox before estimating cost.** We saw a project set to 2 CPU / 8 GB alongside a running 4 vCPU / 8 GiB VM. The project default alone does not establish what the connector received.
+
+On a fresh, unlocked create, the adapter keeps the CPU count in the [dispatch request](https://docs.capy.ai/docks/custom) and maps 4 GiB per CPU to 2 GiB per CPU for 2, 4, 8 or 16 CPUs. For example, a request for 4 CPU / 16 GiB creates 4 CPU / 8 GiB. Wakes keep the existing VM; size-locked snapshots inherit the source size. Cloud fallback can consume Capy machine minutes.
 
 Write a file in both `/workspace` and `/home/user`, install a tool, let the VM stop, then wake the same thread and check all three. Test a connector restart and a clean snapshot restore separately. **Our live test passed Capy Verify, not those additional checks.** Full snapshots may contain credentials. [InstaBox bills](https://instabox.sh/docs/pricing) for running compute and excess allocated disk, even when stopped.
 
