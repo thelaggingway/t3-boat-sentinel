@@ -100,6 +100,22 @@ class Tests(unittest.TestCase):
     def call(self, op):
         return Dock(dict(self.env, CAPY_DOCK_OPERATION=op), self.root).run()
 
+    def test_capy_sizes_keep_cpu_count_at_instabox_ratio(self):
+        for cpu in (2, 4, 8, 16):
+            self.env.update(
+                CAPY_SANDBOX_ID=f"size-{cpu}",
+                CAPY_DOCK_CPUS=str(cpu),
+                CAPY_DOCK_MEMORY_MB=str(cpu * 4096),
+            )
+            self.call("spawn")
+            self.assertEqual(self.created[-1]["vcpus"], cpu)
+            self.assertEqual(self.created[-1]["memMiB"], cpu * 2048)
+
+    def test_native_size_unchanged(self):
+        self.env.update(CAPY_DOCK_CPUS="4", CAPY_DOCK_MEMORY_MB="8192")
+        self.call("spawn")
+        self.assertEqual(self.created[0]["memMiB"], 8192)
+
     def test_lifecycle(self):
         self.assertFalse(self.call("status")["exists"])
         self.assertTrue(self.call("spawn")["created"])

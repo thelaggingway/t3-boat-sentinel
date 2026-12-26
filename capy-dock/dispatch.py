@@ -222,10 +222,11 @@ class Dock:
         else:
             body["templateId"] = "agent-browser"
         if not self.snap or not snap.get("sizeLocked"):
-            body.update(
-                vcpus=int(self.env["CAPY_DOCK_CPUS"]),
-                memMiB=int(self.env["CAPY_DOCK_MEMORY_MB"]),
-            )
+            cpus = int(self.env["CAPY_DOCK_CPUS"])
+            memory = int(self.env["CAPY_DOCK_MEMORY_MB"])
+            if cpus in (2, 4, 8, 16) and memory == cpus * 4096:
+                memory = cpus * 2048
+            body.update(vcpus=cpus, memMiB=memory)
         try:
             op = api("machines", body, key=self.name)
         except HTTPError as error:
