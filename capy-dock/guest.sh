@@ -23,11 +23,13 @@ done
 if ! docker container inspect "$name" >/dev/null 2>&1; then
     install -d -m 0700 /data/capy
     if [[ ! -e /data/capy/home ]]; then
-        seed=$(docker create --entrypoint sleep "$image" infinity)
-        trap 'docker rm "$seed" >/dev/null' EXIT
-        docker cp -a "$seed:/home/user" /data/capy/seed
-        mv /data/capy/{seed,home}
-        install -d -o "$(stat -c %u /data/capy/home)" -g "$(stat -c %g /data/capy/home)" /data/capy/workspace
+        docker run --rm --network none -u 0 --entrypoint sh \
+            --mount type=bind,src=/data/capy,dst=/target "$image" -ec '
+                seed=$(mktemp -d /target/seed.XXXXXX)
+                cp -a /home/user "$seed/home"
+                install -d -o user -g "$(id -gn user)" /target/workspace
+                mv "$seed/home" /target/home
+                rmdir "$seed"'
     fi
     docker create --name "$name" --init --pids-limit 4096 --entrypoint sleep \
         --mount type=bind,src=/data/capy/home,dst=/home/user \
