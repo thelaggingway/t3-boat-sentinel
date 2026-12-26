@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+umask 077
+[[ $(id -un) == capy-instabox && -t 0 ]] || exit 1
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+cli="$HOME/.capy/bin/capy"
+dir="$HOME/.config/capy-instabox"
+dispatch="$(dirname "$(realpath "$0")")/dispatch.py"
+[[ -x $dispatch && -x $cli ]]
+if systemctl --user is-active --quiet capy-dock-connector; then
+    echo 'Connector already running. Stop it before reconfiguring.'
+    exit 1
+fi
+install -d -m 700 "$dir"
+tmp=$(mktemp -d "$XDG_RUNTIME_DIR/capy-pair.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+echo 'Use two scoped keys for the SAME dedicated InstaBox workspace.'
+echo 'Continuing starts a live Dock verification that creates and deletes a billable VM.'
+for key in runtime delete token; do
+    case "$key" in
+        runtime) label='InstaBox (machines:read, machines:write, images:read, images:write)' ;;
+        delete) label='InstaBox (machines:read, machines:delete, images:read, images:delete)' ;;
+        token) label='Capy Org Dock token' ;;
+    esac
+    IFS= read -rs -p "$label: " value
+    echo
+    [[ -n $value ]]
+    printf '%s' "$value" > "$tmp/$key"
+    unset value
+done
+python3 - "$tmp" <<'PY'
+import json, sys
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+def workspace(key):
+    req = Request("https://api.instabox.sh/v1/orgs", headers={"X-API-Key": key})
+    with urlopen(req, timeout=15) as result:
+        data = json.load(result)
+    orgs = data if isinstance(data, list) else data["orgs"]
+    if len(orgs) != 1 or not orgs[0].get("id"):
+        sys.exit("Expected exactly one workspace per key.")
+    return orgs[0]["id"]
+
+try:
+    a, b = [(Path(sys.argv[1]) / name).read_text() for name in ("runtime", "delete")]
+    if a == b or workspace(a) != workspace(b):
+        sys.exit("Use distinct keys from the same workspace.")
+except Exception:
+    sys.exit("Could not verify the workspace. Nothing activated.")
+PY
+"$cli" dock init --dispatch "$dispatch" --token-file "$tmp/token"
+install -m 600 "$tmp/runtime" "$tmp/delete" "$dir/"
+"$cli" dock service install --connector
+systemctl --user is-active capy-dock-connector
