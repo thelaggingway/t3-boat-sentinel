@@ -19,10 +19,12 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def api(path, body=None, *, delete=None, key=None, timeout=30):
+def api(path, body=None, *, delete=None, key=None, timeout=30, check_delete=False):
+    if check_delete and (body is not None or delete):
+        raise ValueError("expected a read-only scope check")
     directory = Path.home() / ".config/capy-instabox"
     headers = {
-        "X-API-Key": (directory / ("delete" if delete else "runtime"))
+        "X-API-Key": (directory / ("delete" if delete or check_delete else "runtime"))
         .read_text()
         .strip()
     }
@@ -37,8 +39,49 @@ def api(path, body=None, *, delete=None, key=None, timeout=30):
         headers=headers,
         method="DELETE" if delete else None,
     )
-    with build_opener(NoRedirect).open(req, timeout=timeout) as response:
-        return json.loads(response.read() or b"{}")
+    try:
+        with build_opener(NoRedirect).open(req, timeout=timeout) as response:
+            return json.loads(response.read() or b"{}")
+    except HTTPError as error:
+        try:
+            code = json.loads(error.read(16384))["error"]["code"]
+        except (ValueError, LookupError, TypeError):
+            code = None
+        known = {
+            "missing_scope",
+            "insufficient_scope",
+            "permission_denied",
+            "spec_not_allowed",
+            "account_disabled",
+            "card_required",
+            "template_not_allowed",
+            "bad_request",
+            "invite_required",
+            "payment_method_required",
+            "subscription_required",
+            "spend_limit_reached",
+            "quota_exceeded",
+            "invalid_key",
+            "expired_key",
+            "revoked_key",
+            "credit_exhausted",
+            "early_allowance_ended",
+            "not_found",
+            "template_limit",
+            "operation_conflict",
+            "idempotency_conflict",
+        }
+        error.reason_code = (
+            code if isinstance(code, str) and code in known else "unknown"
+        )
+        route = path.split("?")[0].split("/")
+        action = (
+            route[-1]
+            if route[-1] in ("exec", "stop", "start", "resume", "snapshots", "exports")
+            else ""
+        )
+        error.stage = f"{req.get_method()} {route[0]} {action}"
+        raise
 
 
 def wait(op):
@@ -183,7 +226,17 @@ class Dock:
                 vcpus=int(self.env["CAPY_DOCK_CPUS"]),
                 memMiB=int(self.env["CAPY_DOCK_MEMORY_MB"]),
             )
-        op = api("machines", body, key=self.name)
+        try:
+            op = api("machines", body, key=self.name)
+        except HTTPError as error:
+            if getattr(error, "reason_code", "") == "spec_not_allowed":
+                print(
+                    "Requested CPU/MiB:",
+                    body.get("vcpus"),
+                    body.get("memMiB"),
+                    file=sys.stderr,
+                )
+            raise
         return self.machine(wait(op).get("machineId") or op["machineId"])
 
     def guest(self, m, action):
@@ -317,6 +370,8 @@ if __name__ == "__main__":
             "InstaBox dispatch failed:",
             type(error).__name__,
             getattr(error, "code", ""),
+            getattr(error, "stage", ""),
+            getattr(error, "reason_code", ""),
             file=sys.stderr,
         )
         sys.exit(1)

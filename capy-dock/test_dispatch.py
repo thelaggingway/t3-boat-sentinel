@@ -1,10 +1,35 @@
+import io
 import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from dispatch import Dock
+
+
+class Diagnostics(unittest.TestCase):
+    def test_redacted_error(self):
+        from dispatch import api
+
+        for code, expected in (
+            ("missing_scope", "missing_scope"),
+            ("private", "unknown"),
+        ):
+            body = io.BytesIO(
+                ('{"error":{"code":"' + code + '","message":"private"}}').encode()
+            )
+            error = HTTPError("url", 403, "Forbidden", {}, body)
+            with (
+                patch("dispatch.build_opener") as opener,
+                patch.object(Path, "read_text", return_value="fixture"),
+            ):
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(HTTPError):
+                    api("machines/private/exec", {})
+                self.assertEqual(error.reason_code, expected)
+                self.assertEqual(error.stage, "POST machines exec")
 
 
 class Tests(unittest.TestCase):
